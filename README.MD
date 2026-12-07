@@ -12,6 +12,19 @@ This repository is for the Applied AI group project, Proposal 5A, *The number is
 
 For example, a filing might show quarterly revenue and nine-month revenue in the same row. To answer “What was revenue for the three months ended September 30?”, the pipeline needs both the revenue row and the column header that identifies the three-month period.
 
+## Generate searchable chunks
+
+From the repository root, run these commands in a Python 3.10+ environment.
+
+```powershell
+py -m pip install -r requirements.txt
+py -m rag.chunking --input "data/fillings/ms-20260930.htm" --filing-id ms-20260930 --output data/chunks/ms-20260930.jsonl
+```
+
+Each UTF-8 line can be read with `json.loads` and index the `text` field. The line includes the section and evidence, and `filing_metadata.company_name` can be passed separately to the LLM. Student 3 can look up the complete record by `chunk_id`. Table IDs count visible HTML tables and physical rows from 1. The final block number distinguishes period groups within the same row. IDs are repeatable for the same input and chunker version.
+
+When the parser cannot resolve a period or unit, the record includes a `review_required` list. Use its table and row numbers to check the source before using that record as evidence. Run `py -m unittest discover -s tests` for the chunking checks.
+
 ## How we evaluate it
 
 We use two representations of the same SEC filing. The pipeline searches the **readable report**. The evaluation script uses the **structured financial facts (XBRL)** to generate questions and their expected answers.
