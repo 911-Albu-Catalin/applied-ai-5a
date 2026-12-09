@@ -1,0 +1,93 @@
+[
+  {
+    "filing_id": "ms-20250930",
+    "company": "Morgan Stanley",
+    "cik": "0000895421",
+    "xml": "../data/facts/ms-20250930_htm.xml",
+    "html": "../data/fillings/ms-20250930.htm",
+    "filing_date": "2025-11-03",
+    "fiscal_year_start": "2025-01-01",
+    "quarter_start": "2025-07-01",
+    "quarter_end": "2025-09-30",
+    "split": "dev",
+    "used_in_development": true
+  },
+  {
+    "filing_id": "ms-20260930",
+    "company": "Morgan Stanley",
+    "cik": "0000895421",
+    "xml": "../data/facts/ms-20260930_htm.xml",
+    "html": "../data/fillings/ms-20260930.htm",
+    "filing_date": "2026-11-05",
+    "fiscal_year_start": "2026-01-01",
+    "quarter_start": "2026-07-01",
+    "quarter_end": "2026-09-30",
+    "split": "test",
+    "used_in_development": true
+  },
+  {
+    "filing_id": "c-20260930",
+    "company": "Citigroup",
+    "cik": "0000831001",
+    "xml": "../data/facts/c-20260930_htm.xml",
+    "html": "../data/fillings/c-20260930.htm",
+    "filing_date": "2026-11-05",
+    "fiscal_year_start": "2026-01-01",
+    "quarter_start": "2026-07-01",
+    "quarter_end": "2026-09-30",
+    "split": "test",
+    "used_in_development": false
+  },
+  {
+    "filing_id": "gs-20260930",
+    "company": "Goldman Sachs",
+    "cik": "0000886982",
+    "xml": "../data/facts/gs-20260930_htm.xml",
+    "html": "../data/fillings/gs-20260930.htm",
+    "filing_date": "2026-11-02",
+    "fiscal_year_start": "2026-01-01",
+    "quarter_start": "2026-07-01",
+    "quarter_end": "2026-09-30",
+    "split": "test",
+    "used_in_development": false
+  },
+  {
+    "filing_id": "jpm-20260930",
+    "company": "JPMorgan Chase",
+    "cik": "0000019617",
+    "xml": "../data/facts/jpm-20260930_htm.xml",
+    "html": "../data/fillings/jpm-20260930.htm",
+    "filing_date": "2026-11-03",
+    "fiscal_year_start": "2026-01-01",
+    "quarter_start": "2026-07-01",
+    "quarter_end": "2026-09-30",
+    "split": "test",
+    "used_in_development": false
+  },
+  {
+    "filing_id": "mtb-20260930",
+    "company": "M&T Bank Corporation",
+    "cik": "0000036270",
+    "xml": "../data/facts/mtb-20260930_htm.xml",
+    "html": "../data/fillings/mtb-20260930.htm",
+    "filing_date": "2026-11-05",
+    "fiscal_year_start": "2026-01-01",
+    "quarter_start": "2026-07-01",
+    "quarter_end": "2026-09-30",
+    "split": "test",
+    "used_in_development": false
+  },
+  {
+    "filing_id": "ora-20260930",
+    "company": "Ormat Technologies",
+    "cik": "0001296445",
+    "xml": "../data/facts/ora-20260930_htm.xml",
+    "html": "../data/fillings/ora-20260930.htm",
+    "filing_date": "2026-11-05",
+    "fiscal_year_start": "2026-01-01",
+    "quarter_start": "2026-07-01",
+    "quarter_end": "2026-09-30",
+    "split": "test",
+    "used_in_development": false
+  }
+]
