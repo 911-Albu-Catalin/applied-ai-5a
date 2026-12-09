@@ -47,7 +47,7 @@ py -m rag.chunking --input "data/fillings/ms-20260930.htm" --filing-id ms-202609
 
 Each UTF-8 line can be read with `json.loads` and index the `text` field. The line includes the section and evidence, and `filing_metadata.company_name` can be passed separately to the LLM. Student 3 can look up the complete record by `chunk_id`. Table IDs count visible HTML tables and physical rows from 1. The final block number distinguishes period groups within the same row. IDs are repeatable for the same input and chunker version.
 
-When the parser cannot resolve a period or unit, the record includes a `review_required` list. Use its table and row numbers to check the source before using that record as evidence. Run `py -m unittest discover -s tests` for the chunking checks.
+When the parser cannot resolve a period or unit, the record includes a `review_required` list. The command reports the five tables with the most flagged chunks so a repeated header problem can be investigated once. If a retrieved answer relies on a flagged chunk, check its specific source row before citing it. Run `py -m unittest discover -s tests` for the chunking checks.
 
 ## Generate evaluation questions and answer keys
 
@@ -81,4 +81,4 @@ For each evaluation question, the pipeline receives only the question and the fi
 
 The scorer can use `evaluation.run.run_questions(open_key, answer_question)` to pass only the question and filing ID to a pipeline callable. It yields the question ID alongside each prediction for scoring afterward. Retrieval continues to index only the HTML chunks in `data/chunks/`.
 
-Report the November results both for the full set and for the subset with `used_in_development == false`. Morgan Stanley’s November 2026 filing is included in the full set because it is a requested evaluation example. It is flagged because the team used it to develop chunking. The five additional filings contribute 30 of the 40 test questions and make up the subset marked `used_in_development == false`.
+Report the November results both for the full set and for the subset with `used_in_development == false`. The team used the Morgan Stanley and JPMorgan Chase filings to develop chunking. Both belong in the full November results. The four remaining filings contribute 24 of the 40 questions to the unseen subset.

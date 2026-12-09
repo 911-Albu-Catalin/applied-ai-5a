@@ -75,6 +75,8 @@ def blocks(node):
 
 
 def heading_level(node, value):
+    if re.fullmatch(r"Consolidated (?:statements? of .+|balance sheets?|income statements?) \(unaudited\)", value, re.I):
+        return 2
     if node.name in HEADINGS:
         return int(node.name[1])
     if len(value) > 160 or value.endswith((".", ";")):
@@ -159,6 +161,9 @@ class FilingReader:
         if not nonempty:
             return
         first = nonempty[0][0].text
+        if (any(c.text.casefold() == "page" for c in nonempty[0])
+                and table.select_one('a[href^="#"]')):
+            return
         if first == "Table of Contents":
             if len(nonempty) == 2 and len(nonempty[1]) == 1:
                 page = nonempty[1][0].text
@@ -186,6 +191,10 @@ class FilingReader:
             return
         explicit = table.find("caption")
         title = visible(explicit) if explicit else self.caption or self.section
+        if (not explicit and len(nonempty[0]) == 1 and nonempty[0][0].start == 0
+                and not (DATE.search(first) or DURATION.search(first) or SCALE.search(first))
+                and any(DURATION.search(c.text) or SCALE.search(c.text) for row in nonempty[1:3] for c in row)):
+            title = first
         caption_scale = SCALE.search(title)
         scale = table_scale(rows) or (caption_scale[1].lower() if caption_scale else self.previous_scale)
         self.previous_scale = scale
@@ -255,8 +264,10 @@ def main():
     counts, review = write_filing(args.input, args.filing_id, args.output)
     print(f"Wrote {counts['paragraph']} paragraphs and {counts['table_row']} table rows to {args.output}")
     if review:
-        print(f"{len(review)} chunks have review_required. Their IDs identify the source table and row.",
-              file=sys.stderr)
+        by_table = Counter(chunk_id.rsplit("-row-", 1)[0] for chunk_id in review)
+        print(f"{len(review)} flagged chunks across {len(by_table)} source tables.", file=sys.stderr)
+        for table_id, count in by_table.most_common(5):
+            print(f"  {table_id}: {count}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -62,7 +62,7 @@
     "quarter_start": "2026-07-01",
     "quarter_end": "2026-09-30",
     "split": "test",
-    "used_in_development": false
+    "used_in_development": true
   },
   {
     "filing_id": "mtb-20260930",
