@@ -1,0 +1,55 @@
+How it works
+Workload. About 30 hours of work per person.
+Groups. Up to 5 people per group.
+Code. All your code lives in a git repository that you share with us.
+Grade.
+50% is the project grade. It is the same for every member of the group.
+50% is an individual oral exam of 15 minutes, where you tell us what your main contribution to the project was. We will also ask a few questions on the course topics that are related to your project.
+AI coding assistants. We recommend using them. But the decisions must be yours, and we want to see them. Find a way to keep track of the "human" decisions you take along the way: what you chose, why, and what you discarded. A simple log file in the repository is enough (for example a DECISIONS.md with a date, the decision and the reason on each line). Keep that part human!
+Submission: ensure that you work in GitHub from the beginning: to understand people work we will also check out how they contributed to the repo (there will be no quantitive considerations, just common sense reading; and we will obviously be considerate of human vs ai content: small contributions in decision critical files, or small example data analyses/labelling do not count less than very large additions of boilerplate/slop code; and ultimately we will ask you to explain better your view on the work. If you want to try to log and submit your coding agents transcripts, that could be an interesting experiment). Make sure we can map handles to students from the repo readme.
+Deadline Share with us by email (luigi.petrucco@afliant.com; elena.leonelli@afliant.com) your repo and any link related to the project (dashboard, app...) by the 13th of December 23:59 AoE. Make sure you include or link a (readable! Properly proof-read if AI generated) comprehensive overview of what the project is, that we can use to start orienting in the codebase. If you make edits after this date, they will not be considered (you can keep automations that keep pulling data in the repo after this date).
+What every project should contain
+The five proposals are thought to map realistic circumstances of AI project you might be asked to develop if you work as data scientist/AI engineer. While work on the project, you can actually make up the client story that is behind it: imagine who might be needing the system, pick one possibility, and try to think about what they could care about in terms of results, metrics, and so on. Make sure that you think about this and discuss it with your group mates; the aim of the projects is to have you consider the context and not only the technical implementation. We are deliberately vague about not stating the context so that you can be creative and fill in the gaps in the way that you like the most - feel free to reach out to us if you have doubts on this point.
+
+Make sure that you consider:
+
+Who you are imagining formulating the request;
+What data could you use to expand the project and improve the results, beyond what we are suggesting?
+What are the best metrics to use given the case you are considering?
+What is the best test set for your system?
+What risk would you expect if you make a real world product out of your application? What could go wrong in production?
+What are simple baselines that could solve the task? Do deep network-based solutions beat those baselines?
+Ideally, aim at producing and deploying something "live": an hosted demo, a running GH Action flow, a small app...especially if you use coding agents, be creative and ambitious!
+Other datasets are welcome. For every proposal below: if you find a different dataset that lets you do a project with a similar approach, propose it to us. If it fits well, it is fine for us.
+
+Where to host your app or dashboard
+Some free services that we brainstormed - the list is not necessarily exhaustive, and not all projects are suited for all hosting solutions:
+
+Streamlit Community Cloud (https://streamlit.io/cloud): the simplest way to put a Python app online. You sign in with GitHub and deploy from your repository. The app goes to sleep when nobody uses it and wakes up on the next visit.
+GitHub Pages with GitHub Actions (https://pages.github.com): a static page, updated by a scheduled job. Good for a dashboard that changes once a day.
+Render (https://render.com): a free web service for any small web app. It goes to sleep after 15 minutes without visits and takes about a minute to wake up.
+Hugging Face Spaces (https://huggingface.co/spaces): Gradio apps, as in the day 4 lab. The free option works only if your Hugging Face account is older than 30 days.
+These are only ideas: any other service is fine.
+
+Proposal 5 · A RAG system that knows when to say "check by hand"
+Topic: LLMs, RAG and evaluation (day 3). Needs: an LLM API (free tiers are enough if you spread the runs over the members' keys); no GPU for 5A, optional for 5B.
+
+This proposal comes in two versions, 5A and 5B. A group picks one of the two. The approach is the same; the documents are different. As stated above, feel free to propose a different text corpus for building the RAG, as long as you decide how to create a validation set.
+
+What they share:
+
+You build a retrieval-augmented system over a collection of long, technical documents.
+Questions and correct answers come with the data or are built by a rule. You do not write or label questions by hand.
+5A · The number is in the filing: an earnings fact sheet
+The documents. The quarterly and annual reports that US-listed companies file with the SEC. They are public and free.
+
+The idea. For a chosen report, your system fills a one-page fact sheet of key figures (revenue, net income, cash, and so on), each with the passage it comes from, or marks the figure "check by hand".
+
+Where the answers come from. Every report also contains the same figures as structured data. So thousands of questions with exact answers can be generated by a rule. The test reports were published in November 2026, after the models were trained, so a right answer has to come from reading the document and not from memory.
+
+An example client - but you can invent your own The editor of a student investment newsletter, who publishes a one-page note on the day a company reports.
+
+Links.
+
+SEC EDGAR, how to access the filings and the structured data: https://www.sec.gov/os/accessing-edgar-data
+FinanceBench (the public benchmark on old reports): https://huggingface.co/datasets/PatronusAI/financebench
