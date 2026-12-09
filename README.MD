@@ -8,9 +8,67 @@ This repository is for the Applied AI group project, Proposal 5A, *The number is
 
 1. **Chunk the report.** Split the SEC filing into searchable passages and table rows. Give each chunk an ID. Keep the table title, column dates, and units with each row so that a number can be traced to the right period.
 2. **Search for evidence.** Given a question, use BM25 to retrieve the five most relevant chunks from the selected filing. We’ll compare BM25 with semantic search using `all-MiniLM-L6-v2` on the same questions.
-3. **Extract the answer.** Give the question and retrieved chunks to an LLM. It returns the value, unit, reporting period, and supporting chunk ID, or `check_by_hand`.
+3. **Extract the answer.** Give the question and retrieved chunks to an LLM. It cites the supporting chunk ID and the exact line that holds the figure, or returns `check_by_hand`. Python then reads the value and period from that line (see [Answer format](#answer-format)).
 
 For example, a filing might show quarterly revenue and nine-month revenue in the same row. To answer “What was revenue for the three months ended September 30?”, the pipeline needs both the revenue row and the column header that identifies the three-month period.
+
+## Answer format
+
+Every part of the project calls one entry point and gets back the same shape: the scorer, the web app, the fact sheet and the baseline without an LLM.
+
+```python
+from rag.pipeline import answer_question
+
+result = answer_question(filing_id, question, retriever="bm25")  # "bm25", "dense" or "hybrid"
+```
+
+When the pipeline finds the figure:
+
+```json
+{
+  "filing_id": "ms-20260930",
+  "question": "What were Morgan Stanley's consolidated net revenues for the three months ended September 30, 2026?",
+  "retriever": "bm25",
+  "retrieved_chunk_ids": ["ms-20260930-table-017-row-05-b01", "..."],
+  "answer": {
+    "status": "answered",
+    "value_usd": 20338000000,
+    "value_shown": "$20,338 million",
+    "period": "Three months ended September 30, 2026",
+    "chunk_id": "ms-20260930-table-017-row-05-b01",
+    "evidence": "Three months ended September 30, 2026: $20,338 million",
+    "reason": null
+  }
+}
+```
+
+When the evidence is not sufficient, `status` is `check_by_hand`, the answer fields are `null`, and `reason` says what to check:
+
+```json
+"answer": {
+  "status": "check_by_hand",
+  "value_usd": null,
+  "value_shown": null,
+  "period": null,
+  "chunk_id": null,
+  "evidence": null,
+  "reason": "evidence period mismatch: question asks for nine months, text shows three months"
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `status` | `"answered"` or `"check_by_hand"` | Whether the pipeline gives a figure |
+| `value_usd` | integer | The figure in plain US dollars, compared with the answer key's `expected_value` |
+| `value_shown` | string | The figure as printed in the filing, for display |
+| `period` | string | The period label as printed in the filing |
+| `chunk_id` | string | The chunk that contains the evidence |
+| `evidence` | string | The exact line quoted from that chunk |
+| `reason` | string | Why the answer needs checking by hand; `null` when answered |
+| `retriever` | string | `bm25`, `dense`, `hybrid`, or `none` for the baseline without an LLM |
+| `retrieved_chunk_ids` | list of strings | The chunks given to the extraction step, used to measure retrieval |
+
+`value_usd`, `value_shown` and `period` are read from the `evidence` line in Python, not taken from the model's reply. If the model's value disagrees with the line it cites, the answer becomes `check_by_hand`.
 
 ## Download filings from SEC EDGAR
 
