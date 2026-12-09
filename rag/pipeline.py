@@ -1,0 +1,93 @@
+"""Retrieval + extraction for one filing and one question.
+
+    python -m rag.pipeline --filing-id ms-20260930 \\
+        --question "What were Institutional Securities' net revenues for the three months ended September 30, 2026?"
+
+Pass --chunk-ids to skip retrieval and give the model exactly those chunks (useful for demos
+and for testing extraction on its own).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from rag.extraction import LLM, extract
+from rag.retrieval import DEFAULT_TOP_K, get_retriever, retrieve
+
+CHUNKS_DIR = Path(__file__).resolve().parents[1] / "data" / "chunks"
+
+
+def chunks_path(filing_id: str, chunks_dir: str | Path = CHUNKS_DIR) -> Path:
+    path = Path(chunks_dir) / f"{filing_id}.jsonl"
+    if not path.exists():
+        raise FileNotFoundError(f"No chunks for filing {filing_id!r}: expected {path}")
+    return path
+
+
+def company_name(filing_id: str, chunks_dir: str | Path = CHUNKS_DIR) -> str:
+    """Company name from the filing metadata the chunker stores on every record."""
+    for chunk in get_retriever(chunks_path(filing_id, chunks_dir)).chunks:
+        name = (chunk.get("filing_metadata") or {}).get("company_name")
+        if name:
+            return name
+    raise ValueError(f"No filing_metadata.company_name in the chunks for {filing_id!r}")
+
+
+def chunks_by_id(filing_id: str, chunk_ids: list[str], chunks_dir: str | Path = CHUNKS_DIR) -> list[dict]:
+    index = {c["chunk_id"]: c for c in get_retriever(chunks_path(filing_id, chunks_dir)).chunks}
+    unknown = [cid for cid in chunk_ids if cid not in index]
+    if unknown:
+        raise KeyError(f"Unknown chunk ids for {filing_id}: {', '.join(unknown)}")
+    return [index[cid] for cid in chunk_ids]
+
+
+def answer_question(
+    filing_id: str,
+    question: str,
+    k: int = DEFAULT_TOP_K,
+    chunk_ids: list[str] | None = None,
+    chunks_dir: str | Path = CHUNKS_DIR,
+    llm: LLM | None = None,
+) -> dict:
+    """Run the pipeline. Returns the retrieved chunks and the validated answer."""
+    if chunk_ids:
+        chunks = chunks_by_id(filing_id, chunk_ids, chunks_dir)
+    else:
+        chunks = retrieve(chunks_path(filing_id, chunks_dir), question, k)
+    answer = extract(company_name(filing_id, chunks_dir), question, chunks, llm=llm)
+    return {
+        "filing_id": filing_id,
+        "question": question,
+        "retrieved_chunk_ids": [c["chunk_id"] for c in chunks],
+        "retrieved_chunks": [{"chunk_id": c["chunk_id"], "text": c["text"]} for c in chunks],
+        "answer": answer,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Answer a question about one filing, citing its evidence.")
+    parser.add_argument("--filing-id", required=True, help="e.g. ms-20260930 (reads data/chunks/<id>.jsonl)")
+    parser.add_argument("--question", required=True)
+    parser.add_argument("-k", type=int, default=DEFAULT_TOP_K, help="chunks to retrieve (default 5)")
+    parser.add_argument("--chunk-ids", nargs="+", help="skip retrieval and use exactly these chunks")
+    parser.add_argument("--chunks-dir", default=CHUNKS_DIR, help="folder holding <filing-id>.jsonl")
+    parser.add_argument("--show-chunks", action="store_true", help="also print the chunks given to the model")
+    args = parser.parse_args()
+
+    result = answer_question(args.filing_id, args.question, args.k, args.chunk_ids, args.chunks_dir)
+
+    # Context goes to stderr so stdout stays pure JSON (pipeable into jq or a file).
+    source = "given" if args.chunk_ids else "retrieved"
+    print(f"Chunks {source} ({len(result['retrieved_chunk_ids'])}):", file=sys.stderr)
+    for chunk in result["retrieved_chunks"]:
+        print(f"  - {chunk['chunk_id']}", file=sys.stderr)
+        if args.show_chunks:
+            print("      " + chunk["text"].replace("\n", "\n      "), file=sys.stderr)
+    print(json.dumps(result["answer"], indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
