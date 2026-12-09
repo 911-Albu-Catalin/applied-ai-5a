@@ -1,0 +1,235 @@
+"""LLM extraction: answer one question from a filing's retrieved chunks, or return check_by_hand.
+
+The model sees the company name, the question, and each chunk as its chunk_id plus its text.
+It must answer only from those chunks and cite the chunk and a verbatim quote.
+Every answer is then checked in Python; anything that fails becomes check_by_hand.
+
+The model is any server with an OpenAI-style /chat/completions API, set with env vars:
+    LLM_BASE_URL  default http://localhost:1234/v1 (LM Studio). OpenAI: https://api.openai.com/v1
+    LLM_MODEL     default: the first model the server lists (fine for a local server)
+    LLM_API_KEY   needed for hosted APIs, ignored by local servers
+"""
+
+import json
+import os
+import re
+import unicodedata
+import urllib.request
+from typing import Callable
+
+ANSWERED = "answered"
+CHECK_BY_HAND = "check_by_hand"
+ANSWER_FIELDS = ["value", "unit", "period", "chunk_id", "evidence"]
+
+# An LLM is any function: chat messages -> reply text. Tests pass a fake one.
+LLM = Callable[[list[dict]], str]
+
+# Field order matters for small models: they write the evidence first and decide the status last,
+# instead of committing to a status before reading the chunks.
+SYSTEM_PROMPT = """\
+You read excerpts ("chunks") of a company's SEC filing and find one figure that answers a question.
+The filing dates may be later than your training data. That is expected: trust the dates in the chunks.
+
+How to answer:
+1. Use ONLY the supplied chunks. No outside knowledge. Never calculate, add, round or convert numbers.
+2. candidates: copy every line, from any chunk, that gives the question's metric for the question's \
+business segment, exactly as written, including its period label. The chunks usually also contain \
+other periods (prior year, nine months, ...). That is normal: list them too.
+3. Pick the ONE candidate whose period label matches the question's period length (three months, \
+six months, nine months, year) AND end date AND year. Lines for other periods are simply ignored; \
+they do not stop you from answering.
+4. If you found that line, fill in:
+   - chunk_id: the exact id of the chunk containing it.
+   - evidence: that line copied character for character from the chunk, e.g. \
+"<period label>: $<number> million".
+   - value: the number without "$", thousands separators or scaling ("$1,234 million" -> 1234). \
+Negative if shown as negative or in parentheses.
+   - unit: currency and scale as written: "USD millions", "USD billions", "USD", "USD per share", \
+"percent", ...
+   - period: the period label as written in the chunk.
+   - status: "answered"; reason: null.
+5. Only if NO candidate matches the requested metric, segment, period length and year: set chunk_id, \
+evidence, value, unit and period to null, status to "check_by_hand", and give a one-sentence reason.
+
+Reply with JSON only.
+"""
+
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "candidates": {"type": "array", "items": {"type": "string"}},
+        "chunk_id": {"type": ["string", "null"]},
+        "evidence": {"type": ["string", "null"]},
+        "value": {"type": ["number", "null"]},
+        "unit": {"type": ["string", "null"]},
+        "period": {"type": ["string", "null"]},
+        "status": {"type": "string", "enum": [ANSWERED, CHECK_BY_HAND]},
+        "reason": {"type": ["string", "null"]},
+    },
+    "required": ["candidates", "chunk_id", "evidence", "value", "unit", "period", "status", "reason"],
+    "additionalProperties": False,
+}
+
+
+def build_messages(company_name, question, chunks):
+    """Chat messages for one question. Each chunk is passed as its id and original text."""
+    blocks = "\n\n".join(f"[chunk_id: {c['chunk_id']}]\n{c['text']}" for c in chunks)
+    user = f"Company: {company_name}\n\nQuestion: {question}\n\nChunks:\n\n{blocks}"
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
+
+
+class ChatModel:
+    """Sends chat messages to the model server set in the env vars and returns its reply."""
+
+    def __init__(self):
+        self.base_url = os.environ.get("LLM_BASE_URL", "http://localhost:1234/v1").rstrip("/")
+        self.api_key = os.environ.get("LLM_API_KEY", "")
+        self.model = os.environ.get("LLM_MODEL") or self.first_model()
+
+    def post(self, path, payload=None):
+        data = json.dumps(payload).encode() if payload is not None else None
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"}
+        request = urllib.request.Request(self.base_url + path, data=data, headers=headers)
+        with urllib.request.urlopen(request, timeout=300) as response:
+            return json.loads(response.read())
+
+    def first_model(self):
+        models = [m["id"] for m in self.post("/models")["data"] if "embed" not in m["id"]]
+        if not models:
+            raise RuntimeError(f"No chat model available at {self.base_url}; set LLM_MODEL.")
+        return models[0]
+
+    def __call__(self, messages):
+        reply = self.post("/chat/completions", {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,  # same answer on every rerun
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "extraction", "strict": True, "schema": RESPONSE_SCHEMA},
+            },
+        })
+        return reply["choices"][0]["message"]["content"] or ""
+
+
+# ---------------------------------------------------------------------------
+# Parsing and checking the model's reply
+# ---------------------------------------------------------------------------
+
+def parse_json_reply(text):
+    """Take the JSON object out of the reply, ignoring <think> blocks, ``` fences and chatter."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end < start:
+        raise ValueError("reply contains no JSON object")
+    return json.loads(text[start:end + 1])
+
+
+def normalize_text(text):
+    """Ignore formatting differences when comparing quotes: quote/dash styles, spaces, case."""
+    text = unicodedata.normalize("NFKC", text)
+    text = text.translate(str.maketrans("’‘“”–—−", "''\"\"---"))
+    return " ".join(text.split()).lower()
+
+
+def numbers_in(text):
+    return [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", text)]
+
+
+def to_number(value):
+    """10029, "10,029", "$10,029" or "(10,029)" -> float; anything else -> None."""
+    text = str(value).replace("$", "").replace(",", "").strip()
+    try:
+        number = float(text.strip("()"))
+    except ValueError:
+        return None
+    return -number if text.startswith("(") else number
+
+
+def periods(text):
+    """Period lengths and years named in the text, e.g. ({"three"}, {"2026"})."""
+    lengths = {m.lower() for m in re.findall(r"\b(three|six|nine|twelve)[\s-]+months?\b", text, re.I)}
+    if re.search(r"\byear\s+ended\b", text, re.I):
+        lengths.add("twelve")
+    years = set(re.findall(r"\b(?:19|20)\d{2}\b", text))
+    return lengths, years
+
+
+def period_conflict(question, text):
+    """Describe a clash between the period in the question and in the text, or None.
+
+    Only a clash when both name a period length (or a year) and they share none, so text
+    that doesn't spell out its period is left to the model.
+    """
+    q_lengths, q_years = periods(question)
+    t_lengths, t_years = periods(text)
+    if q_lengths and t_lengths and not q_lengths & t_lengths:
+        return f"question asks for {'/'.join(sorted(q_lengths))} months, text shows {'/'.join(sorted(t_lengths))} months"
+    if q_years and t_years and not q_years & t_years:
+        return f"question asks for {'/'.join(sorted(q_years))}, text shows {'/'.join(sorted(t_years))}"
+    return None
+
+
+def check_by_hand(reason):
+    return {"status": CHECK_BY_HAND, **{field: None for field in ANSWER_FIELDS}, "reason": reason}
+
+
+def validate(response, question, chunks):
+    """Return the cleaned answer, or check_by_hand with the reason it was rejected."""
+    status = response.get("status")
+    if status == CHECK_BY_HAND:
+        return check_by_hand(response.get("reason") or "model found the evidence insufficient")
+    if status != ANSWERED:
+        return check_by_hand(f"invalid status {status!r}")
+
+    missing = [field for field in ANSWER_FIELDS if response.get(field) in (None, "")]
+    if missing:
+        return check_by_hand(f"answer is missing {', '.join(missing)}")
+
+    value = to_number(response["value"])
+    if value is None:
+        return check_by_hand(f"value {response['value']!r} is not a number")
+
+    chunk_texts = {c["chunk_id"]: c["text"] for c in chunks}
+    chunk_id = str(response["chunk_id"]).strip()
+    if chunk_id not in chunk_texts:
+        return check_by_hand(f"cited chunk {chunk_id!r} is not one of the retrieved chunks")
+
+    evidence = str(response["evidence"]).strip()
+    if normalize_text(evidence) not in normalize_text(chunk_texts[chunk_id]):
+        return check_by_hand(f"evidence is not quoted verbatim from {chunk_id}")
+
+    if abs(value) not in numbers_in(evidence):
+        return check_by_hand(f"value {response['value']} does not appear in the evidence")
+
+    period = str(response["period"]).strip()
+    for label, text in [("evidence", evidence), ("period", period)]:
+        clash = period_conflict(question, text)
+        if clash:
+            return check_by_hand(f"{label} period mismatch: {clash}")
+
+    return {
+        "status": ANSWERED,
+        "value": int(value) if value.is_integer() else value,
+        "unit": str(response["unit"]).strip(),
+        "period": period,
+        "chunk_id": chunk_id,
+        "evidence": evidence,
+    }
+
+
+def extract(company_name, question, chunks, llm=None):
+    """Answer `question` from `chunks` (dicts with chunk_id and text), or return check_by_hand."""
+    if not chunks:
+        return check_by_hand("no chunks were retrieved")
+    llm = llm or ChatModel()
+
+    reply = llm(build_messages(company_name, question, chunks))
+    try:
+        response = parse_json_reply(reply)
+    except ValueError as e:  # json.JSONDecodeError is a ValueError too
+        return check_by_hand(f"could not parse model reply: {e}")
+    return validate(response, question, chunks)
