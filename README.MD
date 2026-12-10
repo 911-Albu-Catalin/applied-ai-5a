@@ -2,7 +2,7 @@
 
 A command-line tool that reads a company’s quarterly or annual report and extracts figures such as revenue, net income, and cash and cash equivalents. Each answer includes the passage or table row that supports it. If the evidence is insufficient, the tool returns `check_by_hand`.
 
-This repository is for the Applied AI group project, Proposal 5A, *The number is in the filing*. We’re starting with the RAG pipeline and its evaluation. The sections below describe the planned implementation.
+This repository is for the Applied AI group project, Proposal 5A, _The number is in the filing_. We’re starting with the RAG pipeline and its evaluation. The sections below describe the planned implementation.
 
 ## How the pipeline works
 
@@ -56,17 +56,17 @@ When the evidence is not sufficient, `status` is `check_by_hand`, the answer fie
 }
 ```
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `status` | `"answered"` or `"check_by_hand"` | Whether the pipeline gives a figure |
-| `value_usd` | integer | The figure in plain US dollars, compared with the answer key's `expected_value` |
-| `value_shown` | string | The figure as printed in the filing, for display |
-| `period` | string | The period label as printed in the filing |
-| `chunk_id` | string | The chunk that contains the evidence |
-| `evidence` | string | The exact line quoted from that chunk |
-| `reason` | string | Why the answer needs checking by hand; `null` when answered |
-| `retriever` | string | `bm25`, `dense`, `hybrid`, or `none` for the baseline without an LLM |
-| `retrieved_chunk_ids` | list of strings | The chunks given to the extraction step, used to measure retrieval |
+| Field                 | Type                              | Meaning                                                                         |
+| --------------------- | --------------------------------- | ------------------------------------------------------------------------------- |
+| `status`              | `"answered"` or `"check_by_hand"` | Whether the pipeline gives a figure                                             |
+| `value_usd`           | integer                           | The figure in plain US dollars, compared with the answer key's `expected_value` |
+| `value_shown`         | string                            | The figure as printed in the filing, for display                                |
+| `period`              | string                            | The period label as printed in the filing                                       |
+| `chunk_id`            | string                            | The chunk that contains the evidence                                            |
+| `evidence`            | string                            | The exact line quoted from that chunk                                           |
+| `reason`              | string                            | Why the answer needs checking by hand; `null` when answered                     |
+| `retriever`           | string                            | `bm25`, `dense`, `hybrid`, or `none` for the baseline without an LLM            |
+| `retrieved_chunk_ids` | list of strings                   | The chunks given to the extraction step, used to measure retrieval              |
 
 `value_usd`, `value_shown` and `period` are read from the `evidence` line in Python, not taken from the model's reply. If the model's value disagrees with the line it cites, the answer becomes `check_by_hand`.
 
@@ -84,13 +84,13 @@ The script selects the latest original 10-Q per ticker within the specified **fi
 
 These companies filed 10-Qs for the quarter ended September 30, 2026. The four banks provide comparisons with Morgan Stanley. Ormat adds an energy company with a different income statement.
 
-| Ticker | Company | SEC filing date |
-| --- | --- | --- |
-| GS | Goldman Sachs | [November 2, 2026](https://www.sec.gov/Archives/edgar/data/886982/000088698226000532/0000886982-26-000532-index.htm) |
-| JPM | JPMorgan Chase | [November 3, 2026](https://www.sec.gov/Archives/edgar/data/19617/000162828026069523/0001628280-26-069523-index.htm) |
-| C | Citigroup | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/831001/000083100126000056/0000831001-26-000056-index.htm) |
-| MTB | M&T Bank | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/36270/000003627026000060/0000036270-26-000060-index.html) |
-| ORA | Ormat Technologies | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/1296445/000129644526000017/0001296445-26-000017-index.htm) |
+| Ticker | Company            | SEC filing date                                                                                                       |
+| ------ | ------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| GS     | Goldman Sachs      | [November 2, 2026](https://www.sec.gov/Archives/edgar/data/886982/000088698226000532/0000886982-26-000532-index.htm)  |
+| JPM    | JPMorgan Chase     | [November 3, 2026](https://www.sec.gov/Archives/edgar/data/19617/000162828026069523/0001628280-26-069523-index.htm)   |
+| C      | Citigroup          | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/831001/000083100126000056/0000831001-26-000056-index.htm)  |
+| MTB    | M&T Bank           | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/36270/000003627026000060/0000036270-26-000060-index.html)  |
+| ORA    | Ormat Technologies | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/1296445/000129644526000017/0001296445-26-000017-index.htm) |
 
 The filename uses the ticker and **report end date**. For example, a JPM report for September 30, 2026 would produce `data/fillings/jpm-20260930.htm` for chunking and `data/facts/jpm-20260930_htm.xml` for evaluation. Reruns reuse existing files. To include a quarterly report in an answer key, add its paths, fiscal dates, and split to `evaluation/filings.json` as described below.
 
@@ -140,3 +140,22 @@ For each evaluation question, the pipeline receives only the question and the fi
 The scorer can use `evaluation.run.run_questions(open_key, answer_question)` to pass only the question and filing ID to a pipeline callable. It yields the question ID alongside each prediction for scoring afterward. Retrieval continues to index only the HTML chunks in `data/chunks/`.
 
 Report the November results both for the full set and for the subset with `used_in_development == false`. The team used the Morgan Stanley and JPMorgan Chase filings to develop chunking. Both belong in the full November results. The four remaining filings contribute 24 of the 40 questions to the unseen subset.
+
+### Run the scorer
+
+```powershell
+py -m evaluation.score --split test --retriever bm25            # add --limit 3 for a quick check
+py -m evaluation.score --rescore evaluation/results/test-bm25-20261210-153000.jsonl
+```
+
+A run saves each question's answer key record and prediction to `evaluation/results/<split>-<retriever>-<timestamp>.jsonl`, then prints the scores and saves them next to it as `.md`. `--rescore` recomputes the scores from a saved file without calling the LLM.
+
+The scorer prints two tables, one for all questions and one for `used_in_development == false`, with counts next to every rate:
+
+| Metric            | Definition                                                                                                                                                                                                                               |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Accuracy          | Correct answers out of all questions. A question is correct when it is `answered` with `value_usd` equal to `expected_value`, or `check_by_hand` when the key marks it `"answerable": false`.                                            |
+| Precision         | Correct answers out of the answered questions                                                                                                                                                                                            |
+| Coverage          | Answered questions out of all questions                                                                                                                                                                                                  |
+| Citation validity | Answers whose chunk was retrieved, whose evidence is quoted from that chunk, and whose evidence parses back to `value_usd`                                                                                                               |
+| Hit@5             | Answerable questions where one of the first five retrieved chunks contains the expected value as the filing prints it, in millions or thousands with commas. This approximates retrieval quality, because the key has no gold chunk IDs. |
