@@ -47,7 +47,7 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(len({r["chunk_id"] for r in results}), k)
 
     def test_methods(self):
-        self.assertEqual(METHODS, ("bm25", "dense", "bge"))
+        self.assertEqual(METHODS, ("bm25", "dense", "bge", "hybrid"))
 
     def test_bm25_returns_k_chunks(self):
         results = retrieve(self.path, QUESTION, k=3, method="bm25")
@@ -65,6 +65,38 @@ class RetrievalTests(unittest.TestCase):
     @unittest.skipUnless(HAS_DENSE, "sentence-transformers not installed")
     def test_bge_returns_k_chunks(self):
         self.assert_valid_results(retrieve(self.path, QUESTION, k=3, method="bge"), 3)
+
+    @unittest.skipUnless(HAS_DENSE, "sentence-transformers not installed")
+    def test_hybrid_returns_k_chunks_in_bm25_shape(self):
+        hybrid = retrieve(self.path, QUESTION, k=3, method="hybrid")
+        self.assert_valid_results(hybrid, 3)
+        self.assertEqual(hybrid[0]["chunk_id"], "c1")
+
+    @unittest.skipUnless(HAS_DENSE, "sentence-transformers not installed")
+    def test_hybrid_score_is_reciprocal_rank_fusion(self):
+        from rag.retrieval.hybrid import CANDIDATES, RRF_K
+
+        expected = {}
+        for method in ("bm25", "dense"):
+            for r in retrieve(self.path, QUESTION, k=CANDIDATES, method=method):
+                expected[r["chunk_id"]] = expected.get(r["chunk_id"], 0.0) + 1 / (RRF_K + r["rank"])
+        hybrid = retrieve(self.path, QUESTION, k=len(CHUNKS), method="hybrid")
+        self.assertEqual({r["chunk_id"] for r in hybrid}, set(expected))
+        for r in hybrid:
+            self.assertAlmostEqual(r["score"], expected[r["chunk_id"]])
+        # a chunk ranked first by both retrievers gets the maximum possible score
+        self.assertAlmostEqual(hybrid[0]["score"], 2 / (RRF_K + 1))
+
+    @unittest.skipUnless(HAS_DENSE, "sentence-transformers not installed")
+    def test_hybrid_reuses_cached_indexes(self):
+        from rag.retrieval import get_retriever
+        from rag.retrieval.dense import get_dense_retriever
+        from rag.retrieval.hybrid import get_hybrid_retriever
+
+        hybrid = get_hybrid_retriever(self.path)
+        self.assertIs(hybrid, get_hybrid_retriever(self.path))
+        self.assertIs(hybrid.bm25, get_retriever(self.path))
+        self.assertIs(hybrid.dense, get_dense_retriever(self.path))
 
     def test_k_larger_than_corpus_returns_all_chunks(self):
         self.assert_valid_results(retrieve(self.path, QUESTION, k=50, method="bm25"), len(CHUNKS))

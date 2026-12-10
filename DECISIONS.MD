@@ -7,3 +7,4 @@
 09.12.2026 - Alexandra Viorel - I've decided to download a few more filings for more companies, in order to test the questions generator and the chunking methods.
 09.12.2026 - Whole team - We've decided how the answer should look like and that it should contain both the value extracted by the LLM and the value extracted using a parser of the evidence. In case the values are not the same we can raise a check by hand. The entry point of the pipeline is `answer_question` which can accept multiple retrieval methods that should be implemented in next steps. 
 10.12.2026 - Catalin Albu - Add semantic search dense method. I've started the implementation using the sentence-transformers/all-MiniLM-L6-v2 model from the course, but Opus 5.5 recommended to try also bge-small-en-v1.5 and compare their results. We will keep one when running the final tests. 
+10.12.2026 - Catalin Albu - Add hybrid approach for retrieval to combine the outputs of both semantic and BM25.
