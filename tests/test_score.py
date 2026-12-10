@@ -186,11 +186,13 @@ class RunTests(unittest.TestCase):
             self.assertIn("| Accuracy | 2 / 2 | 100.0% |", text)
             self.assertEqual(len(asked), 2)  # rescoring did not ask the pipeline again
 
-    def test_unknown_retriever_is_refused_for_now(self):
-        self.assertIsNotNone(pipeline_for("bm25"))
-        for retriever in ("dense", "hybrid", "none"):
-            with self.assertRaises(SystemExit):
-                pipeline_for(retriever)
+    def test_pipeline_uses_the_chosen_retriever(self):
+        for retriever in ("bm25", "dense", "hybrid"):
+            self.assertEqual(pipeline_for(retriever).keywords, {"retriever": retriever})
+
+    def test_baseline_is_refused_before_the_run(self):
+        with self.assertRaisesRegex(SystemExit, "not available yet"):
+            pipeline_for("none")
 
 
 if __name__ == "__main__":

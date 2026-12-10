@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from unittest import mock
 
 from rag.extraction import CHECK_BY_HAND, build_messages, extract, parse_json_reply
 from rag.pipeline import answer_question
@@ -191,6 +192,28 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(result["retriever"])
         self.assertEqual(result["retrieved_chunk_ids"], [NINE_MONTH["chunk_id"]])
         self.assertEqual(result["answer"]["status"], CHECK_BY_HAND)
+
+    def test_retriever_is_passed_to_retrieve(self):
+        # A stand-in search, so this runs without sentence-transformers installed.
+        for retriever in ("dense", "hybrid", "bm25"):
+            with mock.patch("rag.pipeline.retrieve", return_value=[QUARTERLY]) as search:
+                result = answer_question("ms-20260930", QUESTION, retriever=retriever, k=3, llm=fake_llm(GOOD))
+            self.assertEqual(search.call_args.kwargs["method"], retriever)
+            self.assertEqual(search.call_args.args[2], 3)  # k
+            self.assertEqual(result["retriever"], retriever)
+            self.assertEqual(result["answer"], ANSWER)
+
+    def test_baseline_retriever_is_not_available_yet(self):
+        with self.assertRaisesRegex(ValueError, 'retriever "none" .* not available yet'):
+            answer_question("ms-20260930", QUESTION, retriever="none", llm=fake_llm(GOOD))
+
+    def test_unknown_retriever_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "unknown retriever 'bm52'"):
+            answer_question("ms-20260930", QUESTION, retriever="bm52", llm=fake_llm(GOOD))
+        # Also with given chunks, so a typo is never silently ignored.
+        with self.assertRaises(ValueError):
+            answer_question("ms-20260930", QUESTION, retriever="bm52", chunk_ids=[QUARTERLY["chunk_id"]],
+                            llm=fake_llm(GOOD))
 
 
 if __name__ == "__main__":
