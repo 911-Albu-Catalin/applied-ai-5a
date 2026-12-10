@@ -70,6 +70,27 @@ When the evidence is not sufficient, `status` is `check_by_hand`, the answer fie
 
 `value_usd`, `value_shown` and `period` are read from the `evidence` line in Python, not taken from the model's reply. If the model's value disagrees with the line it cites, the answer becomes `check_by_hand`.
 
+## Run the filing explorer
+
+From the repository root, use the same Python environment for both commands.
+
+```powershell
+python -m pip install -r requirements.txt
+python -m streamlit run app/streamlit_app.py
+```
+
+Select a filing in the sidebar or upload an SEC filing as an `.htm` file. Uploads and their chat histories belong to the current session. Select **bm25** and ask a question such as “What were Morgan Stanley's consolidated net revenues for the three months ended September 30, 2026?” with `ms-20260930` selected. Each answer includes the supporting quote and its chunk ID, or a reason to check the filing by hand.
+
+BM25 chat uses the OpenAI-compatible endpoint in `LLM_BASE_URL` (default `http://localhost:1234/v1`). Set `LLM_MODEL` to choose a model and `LLM_API_KEY` if the endpoint requires one. The sidebar labels pending retrieval modes. Until the fact-sheet backend lands, **Generate fact sheet** displays a placeholder row and lets you download it as Markdown.
+
+To import by URL, set your SEC contact header in Streamlit secrets (locally in `.streamlit/secrets.toml`) or in the `SEC_USER_AGENT` environment variable. Replace the example with your own contact details.
+
+```toml
+SEC_USER_AGENT = "Your Name your.email@example.com"
+```
+
+Paste a direct EDGAR HTML link, an SEC inline viewer link, or a 10-Q/10-K filing index link into **SEC filing URL** and click **Import from SEC**. The app selects the imported filing for chat and the fact sheet. Reimporting the same URL reuses the session copy. You can try the [JPMorgan Chase filing index](https://www.sec.gov/Archives/edgar/data/19617/000162828026069523/0001628280-26-069523-index.htm).
+
 ## Download filings from SEC EDGAR
 
 From the repository root, set the SEC contact header to your own name and email address. Pass one or more ticker symbols to download their quarterly reports.

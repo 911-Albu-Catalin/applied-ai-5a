@@ -2,9 +2,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
-from scripts.download_filings import ARCHIVES, SUBMISSIONS, download_pair, select_filing
+from scripts.download_filings import ARCHIVES, SUBMISSIONS, download_filing_html, download_pair, filing_url, select_filing
 
 
 class DownloadFilingsTest(unittest.TestCase):
@@ -14,6 +14,34 @@ class DownloadFilingsTest(unittest.TestCase):
         "form": "10-Q", "filingDate": "2025-11-03", "reportDate": "2025-09-30",
         "accessionNumber": accession, "primaryDocument": "ms-20250930.htm",
     }
+
+    def test_import_from_viewer_and_index(self):
+        base = f"{ARCHIVES}895421/000089542125000539/"
+        doc = base + "ms-20250930.htm"
+        viewer = doc.replace("www.sec.gov/", "www.sec.gov/ix?doc=/")
+        self.assertEqual(filing_url(viewer + "#facts"), doc)
+        index = base + self.accession + "-index.htm"
+        report = b"<html><body>Quarterly report</body></html>"
+        client = Mock()
+        client.get.side_effect = {
+            index: f'<html><table><tr><td>1</td><td>Report</td><td><a href="{viewer}">iXBRL</a></td><td>10-Q</td></tr></table></html>'.encode(),
+            doc: report,
+        }.__getitem__
+        self.assertEqual(download_filing_html(client, index), ("ms-20250930.htm", report))
+        self.assertEqual(client.get.call_args_list, [call(index), call(doc)])
+
+    def test_import_rejects_non_archive_documents_before_fetch(self):
+        client = Mock()
+        for url in ("http://www.sec.gov/Archives/edgar/data/1/2/file.htm",
+                    "https://example.org/Archives/edgar/data/1/2/file.htm",
+                    "https://www.sec.gov/ix?doc=https://example.org/file.htm",
+                    ARCHIVES + "1/2/../file.htm", ARCHIVES + "1/2/facts.xml"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                download_filing_html(client, url)
+        client.get.assert_not_called()
+        client.get.return_value = b"Service unavailable"
+        with self.assertRaisesRegex(ValueError, "Invalid HTML"):
+            download_filing_html(client, ARCHIVES + "1/2/sample.html")
 
     def test_selects_original_by_filing_month_from_archive(self):
         recent = {key: [] for key in self.row}

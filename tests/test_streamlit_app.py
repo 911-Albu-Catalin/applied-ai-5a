@@ -1,0 +1,132 @@
+import json
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from urllib.error import HTTPError
+from unittest.mock import patch
+
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+from app.streamlit_app import save_upload
+from rag import pipeline
+
+
+APP = Path(__file__).resolve().parents[1] / "app" / "streamlit_app.py"
+
+
+def upload(name, html):
+    file = BytesIO(html.encode())
+    file.name = name
+    return file
+
+
+class FilingExplorerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(directory.name)
+        st.cache_resource.clear()
+        self.addCleanup(st.cache_resource.clear)
+
+    def test_upload_name_content_and_reuse(self):
+        first = upload(r"..\reports\quarter one.HTM", "<p>Sales were 42.</p>")
+        second = upload("quarter one.htm", "<p>Sales were 17.</p>")
+        path = save_upload(first, self.folder)
+        self.assertEqual(path.name, "quarter-one.jsonl")
+        with patch("app.streamlit_app.write_filing") as chunker:
+            self.assertEqual(save_upload(first, self.folder), path)
+            chunker.assert_not_called()
+        other = save_upload(second, self.folder)
+        self.assertNotEqual(path.parent, other.parent)
+        self.assertIn("Sales were 42.", path.read_text(encoding="utf-8"))
+        self.assertIn("Sales were 17.", other.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(ValueError, "No visible evidence"):
+            save_upload(upload("quarter one.htm", "<html></html>"), self.folder)
+
+    def test_sec_import_selects_filing_and_reuses_session_copy(self):
+        address = "https://www.sec.gov/Archives/edgar/data/123/456/sample.html"
+        with patch.object(pipeline, "CHUNKS_DIR", self.folder), patch("scripts.download_filings.SecClient") as client:
+            get = client.return_value.get
+            get.side_effect = [b"<html><body><p>Revenue was 123.</p></body></html>",
+                               HTTPError(address, 429, "Too many requests", {}, None)]
+            app = AppTest.from_file(str(APP), default_timeout=20)
+            app.secrets["SEC_USER_AGENT"] = "Example Analyst analyst@example.org"
+            app.run()
+            app.sidebar.text_input[0].input(address)
+            app.sidebar.button[0].click().run()
+            self.assertFalse(app.exception)
+            path = app.selectbox[0].value
+            self.assertEqual(path.stem, "sample")
+            self.assertIn("Revenue was 123.", path.read_text(encoding="utf-8"))
+            app.sidebar.button[0].click().run()
+            client.assert_called_once_with("Example Analyst analyst@example.org", follow_redirects=False)
+            get.assert_called_once_with(address)
+            app.sidebar.text_input[0].input(address.replace("sample", "other"))
+            app.sidebar.button[0].click().run()
+            self.assertIn("429", app.error[0].value)
+            self.assertEqual(app.selectbox[0].value, path)
+
+    def test_chat_and_sheet_survive_reruns(self):
+        evidence = "Sales were $42 million."
+        chunk = {"chunk_id": "sample-p1", "text": evidence,
+                 "filing_metadata": {"company_name": "Example Co"}}
+        path = self.folder / "sample.jsonl"
+        path.write_text(json.dumps(chunk), encoding="utf-8")
+        other = self.folder / "z-other.jsonl"
+        other.write_text(json.dumps(chunk), encoding="utf-8")
+        answer = {"status": "answered", "value": 42, "unit": "USD millions",
+                  "period": "2026", "chunk_id": "sample-p1", "evidence": evidence}
+        with patch.object(pipeline, "CHUNKS_DIR", self.folder), patch("rag.extraction.ChatModel") as model:
+            model.return_value.side_effect = [
+                json.dumps(answer), json.dumps({"status": "check_by_hand", "reason": "Missing quarter"}),
+                ConnectionRefusedError("Model offline"),
+            ]
+            app = AppTest.from_file(str(APP), default_timeout=20).run()
+            app.chat_input[0].set_value("What were sales?").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.metric[0].value, "42 USD millions")
+            self.assertIn(evidence, [item.value for item in app.text])
+            self.assertEqual(app.code[0].value, "sample-p1")
+            app.chat_input[0].set_value("Which quarter?").run()
+            self.assertEqual(app.warning[0].value, "Missing quarter")
+            app.chat_input[0].set_value("Try again").run()
+            self.assertIn("Model offline", app.error[0].value)
+            app.button[0].click().run()
+            sheet, markdown = app.session_state["sheets"][(path, "bm25")]
+            self.assertIn(sheet["rows"][0]["reason"], markdown)
+            self.assertEqual(len(app.table), 1)
+            self.assertEqual(len(app.get("download_button")), 1)
+            app.selectbox[0].select(other).run()
+            self.assertFalse(app.chat_message)
+            self.assertFalse(app.table)
+            app.selectbox[0].select(path).run()
+            self.assertEqual(len(app.chat_message), 6)
+            self.assertEqual(len(app.table), 1)
+            self.assertEqual(model.return_value.call_count, 3)
+            model.assert_called_once()
+
+    def test_baseline_uses_new_pipeline_interface_without_loading_model(self):
+        path = self.folder / "sample.jsonl"
+        path.touch()
+        calls = []
+
+        def baseline(filing_id, question, *, retriever, chunks_dir):
+            calls.append((filing_id, question, retriever, chunks_dir))
+            return {"answer": {"status": "answered", "value_shown": "$42 million",
+                               "period": "Q3", "evidence": "Q3: $42 million", "chunk_id": "row-1"}}
+
+        with patch.object(pipeline, "CHUNKS_DIR", self.folder), \
+                patch.object(pipeline, "answer_question", baseline), patch("rag.extraction.ChatModel") as model:
+            app = AppTest.from_file(str(APP), default_timeout=20).run()
+            app.selectbox[1].select("none").run()
+            app.chat_input[0].set_value("What were sales?").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.metric[0].value, "$42 million")
+            self.assertEqual(calls, [("sample", "What were sales?", "none", self.folder)])
+            model.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
