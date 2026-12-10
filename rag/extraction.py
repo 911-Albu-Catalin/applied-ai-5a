@@ -3,6 +3,8 @@
 The model sees the company name, the question, and each chunk as its chunk_id plus its text.
 It must answer only from those chunks and cite the chunk and a verbatim quote.
 Every answer is then checked in Python; anything that fails becomes check_by_hand.
+The figure and period in the answer are read from the quoted line by rag.evidence, and the
+model's own value and unit only serve as a cross-check.
 
 The model is any server with an OpenAI-style /chat/completions API, set with env vars:
     LLM_BASE_URL  default http://localhost:1234/v1 (LM Studio). OpenAI: https://api.openai.com/v1
@@ -13,13 +15,17 @@ The model is any server with an OpenAI-style /chat/completions API, set with env
 import json
 import os
 import re
-import unicodedata
 import urllib.request
+from decimal import Decimal
 from typing import Callable
+
+from rag.evidence import SCALES, normalize_text, parse_evidence
 
 ANSWERED = "answered"
 CHECK_BY_HAND = "check_by_hand"
-ANSWER_FIELDS = ["value", "unit", "period", "chunk_id", "evidence"]
+# What the pipeline returns (README "Answer format"), and what the model must fill in to answer.
+ANSWER_FIELDS = ["value_usd", "value_shown", "period", "chunk_id", "evidence"]
+MODEL_FIELDS = ["value", "unit", "period", "chunk_id", "evidence"]
 
 # An LLM is any function: chat messages -> reply text. Tests pass a fake one.
 LLM = Callable[[list[dict]], str]
@@ -128,15 +134,19 @@ def parse_json_reply(text):
     return json.loads(text[start:end + 1])
 
 
-def normalize_text(text):
-    """Ignore formatting differences when comparing quotes: quote/dash styles, spaces, case."""
-    text = unicodedata.normalize("NFKC", text)
-    text = text.translate(str.maketrans("’‘“”–—−", "''\"\"---"))
-    return " ".join(text.split()).lower()
+def unit_scale(unit):
+    """What the model's unit multiplies its value by: "USD millions" -> 10**6, "USD" -> 1.
 
-
-def numbers_in(text):
-    return [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", text)]
+    None when the unit is not a dollar total ("USD per share", "percent", "shares") or names
+    no currency, since such a value cannot be compared with value_usd.
+    """
+    unit = str(unit).lower()
+    if re.search(r"%|percent|per\s+(?:\w+\s+)?share|shares|basis\s+points?|bps", unit):
+        return None
+    scale = re.search(r"\b(thousand|million|billion|trillion)s?\b", unit)
+    if scale:
+        return SCALES[scale[1]]
+    return 1 if re.search(r"usd|\$|dollar", unit) else None
 
 
 def to_number(value):
@@ -185,7 +195,7 @@ def validate(response, question, chunks):
     if status != ANSWERED:
         return check_by_hand(f"invalid status {status!r}")
 
-    missing = [field for field in ANSWER_FIELDS if response.get(field) in (None, "")]
+    missing = [field for field in MODEL_FIELDS if response.get(field) in (None, "")]
     if missing:
         return check_by_hand(f"answer is missing {', '.join(missing)}")
 
@@ -193,17 +203,30 @@ def validate(response, question, chunks):
     if value is None:
         return check_by_hand(f"value {response['value']!r} is not a number")
 
-    chunk_texts = {c["chunk_id"]: c["text"] for c in chunks}
+    chunks_by_id = {c["chunk_id"]: c for c in chunks}
     chunk_id = str(response["chunk_id"]).strip()
-    if chunk_id not in chunk_texts:
+    if chunk_id not in chunks_by_id:
         return check_by_hand(f"cited chunk {chunk_id!r} is not one of the retrieved chunks")
 
     evidence = str(response["evidence"]).strip()
-    if normalize_text(evidence) not in normalize_text(chunk_texts[chunk_id]):
+    if normalize_text(evidence) not in normalize_text(chunks_by_id[chunk_id]["text"]):
         return check_by_hand(f"evidence is not quoted verbatim from {chunk_id}")
 
-    if abs(value) not in numbers_in(evidence):
-        return check_by_hand(f"value {response['value']} does not appear in the evidence")
+    # From here on the figure comes from the quoted line, not from the model.
+    parsed = parse_evidence(evidence, chunks_by_id[chunk_id])
+    if parsed is None:
+        return check_by_hand("evidence does not show exactly one dollar amount")
+
+    unit = str(response["unit"]).strip()
+    scale = unit_scale(unit)
+    if scale is None:
+        return check_by_hand(f"model unit {unit!r} is not a dollar amount")
+    shown = f"{response['value']} {unit}"
+    if Decimal(str(value)) * scale != parsed["value_usd"]:
+        return check_by_hand(f"model value {shown} disagrees with evidence {parsed['value_shown']}")
+
+    if parsed["period"] is None:
+        return check_by_hand("evidence line has no period label")
 
     period = str(response["period"]).strip()
     for label, text in [("evidence", evidence), ("period", period)]:
@@ -213,11 +236,12 @@ def validate(response, question, chunks):
 
     return {
         "status": ANSWERED,
-        "value": int(value) if value.is_integer() else value,
-        "unit": str(response["unit"]).strip(),
-        "period": period,
+        "value_usd": parsed["value_usd"],
+        "value_shown": parsed["value_shown"],
+        "period": parsed["period"],
         "chunk_id": chunk_id,
         "evidence": evidence,
+        "reason": None,
     }
 
 
