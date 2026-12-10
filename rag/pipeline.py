@@ -18,6 +18,7 @@ from rag.extraction import LLM, extract
 from rag.retrieval import DEFAULT_TOP_K, get_retriever, retrieve
 
 CHUNKS_DIR = Path(__file__).resolve().parents[1] / "data" / "chunks"
+RETRIEVER = "bm25"  # the only retrieval method so far
 
 
 def chunks_path(filing_id: str, chunks_dir: str | Path = CHUNKS_DIR) -> Path:
@@ -52,7 +53,10 @@ def answer_question(
     chunks_dir: str | Path = CHUNKS_DIR,
     llm: LLM | None = None,
 ) -> dict:
-    """Run the pipeline. Returns the retrieved chunks and the validated answer."""
+    """Run the pipeline. Returns the ids of the chunks given to the model and the validated answer.
+
+    With chunk_ids, retrieval is skipped and "retriever" is None.
+    """
     if chunk_ids:
         chunks = chunks_by_id(filing_id, chunk_ids, chunks_dir)
     else:
@@ -61,8 +65,8 @@ def answer_question(
     return {
         "filing_id": filing_id,
         "question": question,
+        "retriever": None if chunk_ids else RETRIEVER,
         "retrieved_chunk_ids": [c["chunk_id"] for c in chunks],
-        "retrieved_chunks": [{"chunk_id": c["chunk_id"], "text": c["text"]} for c in chunks],
         "answer": answer,
     }
 
@@ -80,9 +84,9 @@ def main() -> None:
     result = answer_question(args.filing_id, args.question, args.k, args.chunk_ids, args.chunks_dir)
 
     # Context goes to stderr so stdout stays pure JSON (pipeable into jq or a file).
-    source = "given" if args.chunk_ids else "retrieved"
+    source = "given" if args.chunk_ids else f"retrieved by {result['retriever']}"
     print(f"Chunks {source} ({len(result['retrieved_chunk_ids'])}):", file=sys.stderr)
-    for chunk in result["retrieved_chunks"]:
+    for chunk in chunks_by_id(args.filing_id, result["retrieved_chunk_ids"], args.chunks_dir):
         print(f"  - {chunk['chunk_id']}", file=sys.stderr)
         if args.show_chunks:
             print("      " + chunk["text"].replace("\n", "\n      "), file=sys.stderr)
