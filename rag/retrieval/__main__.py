@@ -1,4 +1,4 @@
-"""CLI: python -m rag.retrieval <chunks.jsonl> "<question>" [-k N] [-m bm25|minilm|bge] [--json]"""
+"""CLI: python -m rag.retrieval <chunks.jsonl> "<question>" [-k N] [-m bm25|dense|bge] [--json]"""
 
 import argparse
 import json
