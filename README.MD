@@ -8,9 +8,123 @@ This repository is for the Applied AI group project, Proposal 5A, *The number is
 
 1. **Chunk the report.** Split the SEC filing into searchable passages and table rows. Give each chunk an ID. Keep the table title, column dates, and units with each row so that a number can be traced to the right period.
 2. **Search for evidence.** Given a question, use BM25 to retrieve the five most relevant chunks from the selected filing. We’ll compare BM25 with semantic search using `all-MiniLM-L6-v2` on the same questions.
-3. **Extract the answer.** Give the question and retrieved chunks to an LLM. It returns the value, unit, reporting period, and supporting chunk ID, or `check_by_hand`.
+3. **Extract the answer.** Give the question and retrieved chunks to an LLM. It cites the supporting chunk ID and the exact line that holds the figure, or returns `check_by_hand`. Python then reads the value and period from that line (see [Answer format](#answer-format)).
 
 For example, a filing might show quarterly revenue and nine-month revenue in the same row. To answer “What was revenue for the three months ended September 30?”, the pipeline needs both the revenue row and the column header that identifies the three-month period.
+
+## Answer format
+
+Every part of the project calls one entry point and gets back the same shape: the scorer, the web app, the fact sheet and the baseline without an LLM.
+
+```python
+from rag.pipeline import answer_question
+
+result = answer_question(filing_id, question, retriever="bm25")  # "bm25", "dense" or "hybrid"
+```
+
+When the pipeline finds the figure:
+
+```json
+{
+  "filing_id": "ms-20260930",
+  "question": "What were Morgan Stanley's consolidated net revenues for the three months ended September 30, 2026?",
+  "retriever": "bm25",
+  "retrieved_chunk_ids": ["ms-20260930-table-017-row-05-b01", "..."],
+  "answer": {
+    "status": "answered",
+    "value_usd": 20338000000,
+    "value_shown": "$20,338 million",
+    "period": "Three months ended September 30, 2026",
+    "chunk_id": "ms-20260930-table-017-row-05-b01",
+    "evidence": "Three months ended September 30, 2026: $20,338 million",
+    "reason": null
+  }
+}
+```
+
+When the evidence is not sufficient, `status` is `check_by_hand`, the answer fields are `null`, and `reason` says what to check:
+
+```json
+"answer": {
+  "status": "check_by_hand",
+  "value_usd": null,
+  "value_shown": null,
+  "period": null,
+  "chunk_id": null,
+  "evidence": null,
+  "reason": "evidence period mismatch: question asks for nine months, text shows three months"
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `status` | `"answered"` or `"check_by_hand"` | Whether the pipeline gives a figure |
+| `value_usd` | integer | The figure in plain US dollars, compared with the answer key's `expected_value` |
+| `value_shown` | string | The figure as printed in the filing, for display |
+| `period` | string | The period label as printed in the filing |
+| `chunk_id` | string | The chunk that contains the evidence |
+| `evidence` | string | The exact line quoted from that chunk |
+| `reason` | string | Why the answer needs checking by hand; `null` when answered |
+| `retriever` | string | `bm25`, `dense`, `hybrid`, or `none` for the baseline without an LLM |
+| `retrieved_chunk_ids` | list of strings | The chunks given to the extraction step, used to measure retrieval |
+
+`value_usd`, `value_shown` and `period` are read from the `evidence` line in Python, not taken from the model's reply. If the model's value disagrees with the line it cites, the answer becomes `check_by_hand`.
+
+## Download filings from SEC EDGAR
+
+From the repository root, set the SEC contact header to your own name and email address. Pass one or more ticker symbols to download their quarterly reports.
+
+```powershell
+py -m pip install -r requirements.txt
+$env:SEC_USER_AGENT = "Your Name your.email@example.com"
+py scripts/download_filings.py GS JPM C MTB ORA --filed-month 2026-11
+```
+
+The script selects the latest original 10-Q per ticker within the specified **filing month**. Omit `--filed-month` for the latest available 10-Q, or pass `--form 10-K` for an annual report. The filings come from the [SEC submissions API and EDGAR archive](https://www.sec.gov/search-filings/edgar-application-programming-interfaces).
+
+These companies filed 10-Qs for the quarter ended September 30, 2026. The four banks provide comparisons with Morgan Stanley. Ormat adds an energy company with a different income statement.
+
+| Ticker | Company | SEC filing date |
+| --- | --- | --- |
+| GS | Goldman Sachs | [November 2, 2026](https://www.sec.gov/Archives/edgar/data/886982/000088698226000532/0000886982-26-000532-index.htm) |
+| JPM | JPMorgan Chase | [November 3, 2026](https://www.sec.gov/Archives/edgar/data/19617/000162828026069523/0001628280-26-069523-index.htm) |
+| C | Citigroup | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/831001/000083100126000056/0000831001-26-000056-index.htm) |
+| MTB | M&T Bank | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/36270/000003627026000060/0000036270-26-000060-index.html) |
+| ORA | Ormat Technologies | [November 5, 2026](https://www.sec.gov/Archives/edgar/data/1296445/000129644526000017/0001296445-26-000017-index.htm) |
+
+The filename uses the ticker and **report end date**. For example, a JPM report for September 30, 2026 would produce `data/fillings/jpm-20260930.htm` for chunking and `data/facts/jpm-20260930_htm.xml` for evaluation. Reruns reuse existing files. To include a quarterly report in an answer key, add its paths, fiscal dates, and split to `evaluation/filings.json` as described below.
+
+## Generate searchable chunks
+
+From the repository root, run these commands in a Python 3.10+ environment.
+
+```powershell
+py -m pip install -r requirements.txt
+py -m rag.chunking --input "data/fillings/ms-20260930.htm" --filing-id ms-20260930 --output data/chunks/ms-20260930.jsonl
+```
+
+Each UTF-8 line can be read with `json.loads` and index the `text` field. The line includes the section and evidence, and `filing_metadata.company_name` can be passed separately to the LLM. Student 3 can look up the complete record by `chunk_id`. Table IDs count visible HTML tables and physical rows from 1. The final block number distinguishes period groups within the same row. IDs are repeatable for the same input and chunker version.
+
+When the parser cannot resolve a period or unit, the record includes a `review_required` list. Use its table and row numbers to check the source before using that record as evidence. Run `py -m unittest discover -s tests` for the chunking checks.
+
+## Generate evaluation questions and answer keys
+
+From the repository root, run:
+
+```powershell
+py -m evaluation.generate --manifest evaluation/filings.json --split dev
+py -m evaluation.generate --manifest evaluation/filings.json --split test
+```
+
+The generator writes one JSONL record per eligible metric and period to `evaluation/answer_keys/dev.jsonl` or `test.jsonl`. Each record contains the question, stable question and filing IDs, an exact base-USD amount as a decimal string, the relevant dates, and the XBRL concept and context ID. Use `context_ids` when present to trace equivalent contexts. A conflict skips the affected question and prints the candidate values and context IDs to standard error. A missing input file fails the run before the previous key is replaced.
+
+Each Morgan Stanley filing supplies ten questions. The generator asks about consolidated net income, net income attributable to Morgan Stanley, and net revenues for both the quarter and fiscal year to date. It also asks about cash and cash equivalents and total assets at quarter-end and the previous fiscal year-end. The optional manifest field `fiscal_year_start` enables these comparison periods. When the fiscal year begins with the requested quarter, the generator asks each income statement question once.
+
+The wording uses `{company}`, `{metric}`, and `{period}` placeholders. To add a supported USD metric, add one `Metric` entry in `evaluation/generate.py` with its ID, verified XBRL concept, period type, and display label. Choose a shared template that fits the label’s grammar. For example, consolidated net revenues and consolidated total assets both use `What were {company}’s {metric} {period}?`.
+
+To add a filing, copy an entry in `evaluation/filings.json`. Use the same filing ID as its HTML chunks and give the 10-digit registrant CIK, filing date, and exact fiscal-quarter dates. Resolve XML and HTML paths relative to the manifest. Set `used_in_development` to true for any report the team inspected while building the pipeline. Test membership uses the November 2026 SEC filing date.
+
+The development reference is Morgan Stanley’s quarter ended September 30, 2025. In its consolidated income statement, the three-month column shows net income of $4,655 million and net revenues of $18,224 million. The consolidated balance sheet shows quarter-end cash of $103,734 million. Multiply the displayed values by one million when comparing them to the key. [Development filing and source documents](https://www.sec.gov/Archives/edgar/data/895421/000089542125000539/0000895421-25-000539-index.htm)
 
 ## How we evaluate it
 
@@ -23,4 +137,6 @@ For each evaluation question, the pipeline receives only the question and the fi
 - **Citation:** Does the cited passage or table row support the answer?
 - **Coverage:** What fraction of questions received an answer, and how many were marked `check_by_hand`?
 
-We’ll use older filings for development and reserve filings published in November 2026 for the final test.
+The scorer can use `evaluation.run.run_questions(open_key, answer_question)` to pass only the question and filing ID to a pipeline callable. It yields the question ID alongside each prediction for scoring afterward. Retrieval continues to index only the HTML chunks in `data/chunks/`.
+
+Report the November results both for the full set and for the subset with `used_in_development == false`. Morgan Stanley’s November 2026 filing is included in the full set because it is a requested evaluation example. It is flagged because the team used it to develop chunking. The five additional filings contribute 30 of the 40 test questions and make up the subset marked `used_in_development == false`.
