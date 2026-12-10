@@ -34,19 +34,19 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 from evaluation.run import run_questions
 from rag.evidence import normalize_text, parse_evidence
 from rag.extraction import ANSWERED, CHECK_BY_HAND
-from rag.pipeline import CHUNKS_DIR, answer_question
+from rag.pipeline import CHUNKS_DIR, RETRIEVERS, answer_question, check_retriever
 from rag.retrieval import load_chunks
 
 EVALUATION_DIR = Path(__file__).resolve().parent
 ANSWER_KEYS_DIR = EVALUATION_DIR / "answer_keys"
 RESULTS_DIR = EVALUATION_DIR / "results"
 SPLITS = ("dev", "test")
-RETRIEVERS = ("bm25", "dense", "hybrid", "none")
 HIT_K = 5
 
 
@@ -208,10 +208,12 @@ def report(records: list[dict], name: str, store: ChunkStore | None = None) -> s
 # ---------------------------------------------------------------------------
 
 def pipeline_for(retriever: str):
-    if retriever == "bm25":
-        return answer_question
-    # answer_question has no retriever parameter yet, so only its BM25 search can be scored.
-    raise SystemExit(f"--retriever {retriever} is not available yet: answer_question only uses bm25")
+    """answer_question with this retriever; stops before the run if the pipeline cannot use it."""
+    try:
+        check_retriever(retriever)
+    except ValueError as e:
+        raise SystemExit(f"--retriever {retriever}: {e}")
+    return partial(answer_question, retriever=retriever)
 
 
 def run(split: str, retriever: str, limit: int | None = None, pipeline=None,
