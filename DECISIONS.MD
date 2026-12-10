@@ -1,2 +1,3 @@
 07.12.2026 - Catalin Albu - I've decided the initial folder structure for the RAG system. We still need to add the folders for UI and backend. For now we will use it programatically.
 07.12.2025 - Catalin Albu - I am starting with a BM25 for searching. I will also transform the retrieval script to a package, that will contain in other retrieval methods. LRU caching should be added for future evalation to speed it up.
+10.12.2026 - Catalin Albu - Add semantic search dense method. I've started the implementation using the sentence-transformers/all-MiniLM-L6-v2 model from the course, but Opus 5.5 recommended to try also bge-small-en-v1.5 and compare their results. We will keep one when running the final tests. 
