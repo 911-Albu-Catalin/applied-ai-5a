@@ -13,6 +13,8 @@ from tempfile import NamedTemporaryFile
 
 from lxml import etree
 
+from evaluation.unanswerable import chunk_texts, missing_metric, missing_period
+
 
 XBRL = "{http://www.xbrl.org/2003/instance}"
 NIL = "{http://www.w3.org/2001/XMLSchema-instance}nil"
@@ -165,6 +167,17 @@ def reporting_periods(filing, start, end):
     return periods
 
 
+def unanswerable_record(filing, key, question, start, end, rule):
+    return {
+        "question_id": f"{filing['filing_id']}-{key}-{start}-{end}-unanswerable-{rule}",
+        "filing_id": filing["filing_id"], "question": question,
+        "answerable": False, "expected_value": None, "unit": "USD",
+        "start_date": start.isoformat(), "end_date": end.isoformat(),
+        "unanswerable_reason": f"{rule} not reported",
+        "used_in_development": filing["used_in_development"],
+    }
+
+
 def filing_answers(filing, directory):
     start = date.fromisoformat(filing["quarter_start"])
     end = date.fromisoformat(filing["quarter_end"])
@@ -204,13 +217,31 @@ def filing_answers(filing, directory):
     if report_ends != {filing["quarter_end"]}:
         raise ValueError("DocumentPeriodEndDate for the registrant does not match the manifest")
     records, skips = [], []
+    quarter_metric = None
     for metric in METRICS:
         for dates, label in periods[metric.period]:
             try:
                 record = select_answer(metric, facts[metric.concept], contexts, units, filing, dates, label)
                 records.append(record)
+                if quarter_metric is None and dates.get("start_date") == filing["quarter_start"]:
+                    quarter_metric = metric
             except ValueError as exc:
                 skips.append(f"{filing['filing_id']} {metric.key} {label}: {exc}")
+
+    texts = chunk_texts(filing, directory)
+    if quarter_metric and (period := missing_period(contexts, texts, start, end)):
+        first, last, months = period
+        length = "six" if months == 6 else "three"
+        question = quarter_metric.template.format(company=filing["company"], metric=quarter_metric.label,
+                                                  period=f"for the {length} months ended {display_date(last)}")
+        record = unanswerable_record(filing, quarter_metric.key, question, first, last, "period")
+        record["xbrl_concept"] = f"us-gaap:{quarter_metric.concept}"
+        records.append(record)
+    if candidate := missing_metric(filing["cik"], root, contexts, texts):
+        key, label = candidate
+        question = AMOUNT_QUESTION.format(company=filing["company"], metric=label,
+                                          period=periods["duration"][0][1])
+        records.append(unanswerable_record(filing, key, question, start, end, "metric"))
     return records, skips
 
 
