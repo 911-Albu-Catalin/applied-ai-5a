@@ -11,10 +11,12 @@ MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(
 DATE = re.compile(rf"\b{MONTH}\.?\s+\d{{1,2}},?\s+(?:19|20)\d{{2}}\b", re.I)
 DURATION = re.compile(r"\b(?:(?:three|six|nine|twelve|\d+)\s+months?|years?|quarters?)\s+ended\b", re.I)
 YEAR = re.compile(r"(?:19|20)\d{2}")
-QUARTER = re.compile(r"\b(?:[1-4]Q|Q[1-4])\s+(?:19|20)\d{2}\b", re.I)
+QUARTER = re.compile(r"\b(?:([1-4])Q|Q([1-4]))\s*((?:19|20)?\d{2})\b", re.I)
+MONTH_DAY = re.compile(rf"\b{MONTH}\.?\s+\d{{1,2}}\b", re.I)
+FOOTNOTE = re.compile(r"(?:\([a-z]\))+", re.ASCII)
 SCALE = re.compile(r"\bin\s+(thousand|million|billion)s?\b", re.I)
 NUMBER = re.compile(r"(?:[$€£]\s*)?[-+−(]?\s*[\d,.]+(?:\s*\))?\s*%?|[—–-]|N/[AM]", re.I)
-MARKS = {"$", "£", "€", "%", "(", ")"}
+MARKS = {"$", "£", "€", "%", "(", ")", "#"}
 
 
 def clean(text):
@@ -83,9 +85,19 @@ def is_data(cells):
     if len(cells) < 2:
         return False
     label, *values = cells
-    if SCALE.search(label.text) and label.text.startswith(("$ in", "in ")):
+    if SCALE.search(label.text) and re.match(r"^\(?\s*\$?\s*in\s", label.text, re.I):
+        return False
+    if all(YEAR.fullmatch(c.text) or QUARTER.fullmatch(c.text) or c.text.casefold() in
+           {"change", "% change", "change %"} for c in cells):
+        return False
+    if (DURATION.search(label.text) or MONTH_DAY.search(label.text) or SCALE.search(label.text)) and all(
+            YEAR.fullmatch(c.text) or c.text.casefold() == "change" for c in values):
         return False
     if all(c.node.name == "th" for c in cells):
+        return False
+    if (YEAR.fullmatch(label.text) or MONTH_DAY.search(label.text)) and any(
+            YEAR.fullmatch(c.text) for c in values) and all(
+            YEAR.fullmatch(c.text) or (not NUMBER.fullmatch(c.text) and c.text not in MARKS) for c in values):
         return False
     if all(YEAR.fullmatch(c.text) for c in values) and (
             label.start or YEAR.fullmatch(label.text) or " in " in label.text.lower() or label.node.name == "th"):
@@ -125,6 +137,8 @@ def fields(cells):
     pending = ""
     result = []
     for c in cells:
+        if FOOTNOTE.fullmatch(c.text):
+            continue
         if c.text in {"%", ")"} and result:
             col, amount = result[-1]
             result[-1] = col, amount + c.text
@@ -138,16 +152,32 @@ def fields(cells):
     return result
 
 
-def period_header(parts):
+def period_header(parts, years=()):
     header = clean(" ".join(dict.fromkeys(parts)))
     header = re.sub(r"\(Unaudited\)", "", header, flags=re.I)
     header = re.sub(r",\s*(?=\d{4}\b)", ", ", header)
     duration = DURATION.search(header)
+    # A metric or segment name may sit between the month/day band and the year band.
+    day = MONTH_DAY.search(header)
+    year_parts = [p for p in parts if YEAR.fullmatch(p)]
+    if day and len(year_parts) == 1 and not DATE.search(header):
+        rest = [p for p in parts if p != year_parts[0]]
+        header = MONTH_DAY.sub(lambda m: m[0] + ", " + year_parts[0], clean(" ".join(rest)), count=1)
     dates = list(DATE.finditer(header))
     if not dates:
         quarter = QUARTER.search(header)
         if quarter:
-            return "Quarter", quarter[0], QUARTER.sub("", header).strip()
+            year = quarter[3]
+            if len(year) == 2:
+                # Expand within the century indicated by four-digit headers in this table.
+                centuries = {y[:2] for y in years if abs(int(y) % 100 - int(year)) <= 5}
+                if len(centuries) == 1:
+                    year = next(iter(centuries)) + year
+            name = f"Q{quarter[1] or quarter[2]} {year}" if len(year) == 4 else quarter[0]
+            return "Quarter", name, QUARTER.sub("", header).strip()
+        annual = re.search(r"\bFull[- ]year\s+((?:19|20)\d{2})\b", header, re.I)
+        if annual:
+            return "Full year", annual[0], clean(header.replace(annual[0], ""))
         return "", header.strip(), ""
     date = " and ".join(m[0] for m in dates)
     if duration:
@@ -156,13 +186,15 @@ def period_header(parts):
     else:
         block, period = "As of", "As of " + date
     detail = DATE.sub("", DURATION.sub("", header))
-    detail = clean(re.sub(r"\b(?:at|as of|and)\b", "", detail, flags=re.I)).strip(" ,|")
+    detail = clean(re.sub(r"\b(?:as of or for the|at|as of|and)\b", "", detail, flags=re.I)).strip(" ,|")
     return block, period, detail
 
 
 def amount_text(raw, context, scale, currency, change, count_scale=None):
     """Only expand units evidenced by the row, column, or table."""
-    if raw.upper() in {"N/M", "N/A"} or raw.strip("$£€% ") in {"—", "–", "-"}:
+    if raw.upper() in {"N/M", "NM", "NA", "N/A"} or raw.strip("$£€% ") in {"—", "–", "-"}:
+        return raw, True
+    if raw.startswith("#") and raw[1:].isdigit():
         return raw, True
     if not NUMBER.fullmatch(raw):
         return raw, bool(re.search(r"\b(?:points|bps|years|times|per MWh|per MMBTu)\b|%", raw))
@@ -171,7 +203,7 @@ def amount_text(raw, context, scale, currency, change, count_scale=None):
     number = raw.strip("$£€% ").replace("−", "-")
     if number.startswith("(") and number.endswith(")"):
         number = "-" + number[1:-1].strip()
-    if "%" in raw or change or re.search(r"\bpercent(?:age)?\b|%\s*$", unit_context):
+    if "%" in raw or change or re.search(r"\bpercent(?:age)?\b|%\s*(?:of\b|$)", unit_context):
         if change and not number.startswith(("-", "+")) and float(number.replace(",", "")) > 0:
             number = "+" + number
         return number + "%", True
@@ -179,18 +211,57 @@ def amount_text(raw, context, scale, currency, change, count_scale=None):
         scale = match[1].lower()
     sign = "-" if number.startswith("-") else ""
     money = sign + symbol + number.lstrip("-")
+    if re.search(r"\b(?:shares outstanding(?!:)|shares purchased|number of shares|weighted.average (?:basic |diluted )?shares|average shares|common shares at period-end)\b", unit_context):
+        return clean(f"{number} {scale if count_scale is None else count_scale} shares"), True
     if re.search(r"\bper (?:\w+ ){0,2}share\b", unit_context):
         return money + " per share", bool(symbol)
-    if re.search(r"\b(?:shares outstanding(?!:)|shares purchased|number of shares|weighted.average shares)\b", unit_context):
-        return clean(f"{number} {scale if count_scale is None else count_scale} shares"), True
     if re.search(r"\bbps\b|basis points?", unit_context):
         return number + " basis points", True
     if "trades" in unit_context and not symbol:
         return clean(f"{number} {scale} trades"), True
     if "employees" in unit_context or "households" in unit_context:
         noun = "employees" if "employees" in unit_context else "households"
-        return clean(f"{number} {scale} {noun}"), True
+        return clean(f"{number} {scale if count_scale is None else count_scale} {noun}"), True
     return clean(f"{money} {scale}"), bool(symbol)
+
+
+@dataclass
+class TableUnits:
+    scale: str
+    currency: str
+    caption: str
+    declaration: str
+
+    def render(self, raw, path, column, detail, symbols, percent_change):
+        # Unit exceptions in a table caption describe multiple metrics. Resolve
+        # the unit using the actual row and column rather than that whole caption.
+        descriptors = [p for p in column if not SCALE.search(p) or not re.search(r"\bexcept\b", p, re.I)]
+        unit_context = " ".join([*path, *descriptors])
+        if re.search(r"\bmarket capitalization\b", path[-1], re.I):
+            unit_context = path[-1]
+        if ("%" in symbols and
+                re.search(r"\b(?:overhead ratio|return on|capital ratio|leverage ratio|coverage ratio|loans-to-deposits ratio|SLR|LCR|ROTCE|ROE)\b", path[-1], re.I)):
+            unit_context += " percent"
+        if any(s.casefold() == "share" for s in column) and symbols == {"%"}:
+            unit_context += " percent"
+        if any(s.casefold() == "rank" for s in column) and raw.isdigit():
+            raw = "#" + raw
+        if symbols == {"%"} and any(re.search(r"\brate\b", s, re.I) for s in descriptors):
+            unit_context += " percent"
+        if "bps" in self.declaration.lower():
+            unit_context += " basis points"
+        if "shares outstanding" in self.caption.lower() and not self.currency:
+            unit_context += " shares outstanding"
+        count_scale = "" if re.search(r"shares purchased|shares outstanding|number of shares", detail, re.I) else None
+        if "employee" in path[-1].lower() and "except" in self.declaration.lower() and "employee" in self.declaration.lower():
+            count_scale = ""
+        if any(re.fullmatch(r"Shares(?:\([a-z]\))?", s, re.I) for s in column) and NUMBER.fullmatch(raw) and raw[0].isdigit():
+            return raw + " shares", True
+        if any(re.search(r"\b(?:issue|redemption) date\b", s, re.I) for s in column) and re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", raw):
+            return raw, True
+        if any(s.casefold() in {"description", "financial effect of loan modifications"} for s in column) and re.search(r"[a-z]{3}", raw, re.I):
+            return raw, True
+        return amount_text(raw, unit_context, self.scale, self.currency, percent_change, count_scale)
 
 
 def financial_rows(rows, scale, caption, context_date=""):
@@ -218,11 +289,14 @@ def financial_rows(rows, scale, caption, context_date=""):
             return
     header_dates = []
     table_units = ""
+    stub_period = ""
+    header_years = set()
     for row in rows:
         if is_data(row):
             break
         for c in row:
             header_dates.extend(DATE.findall(c.text))
+            header_years.update(re.findall(r"\b(?:19|20)\d{2}\b", c.text))
             if c.start == 0 and (SCALE.search(c.text) or "bps" in c.text.lower()):
                 table_units = c.text
     header_dates = list(dict.fromkeys(header_dates))
@@ -230,16 +304,34 @@ def financial_rows(rows, scale, caption, context_date=""):
     row_years = {date[-4:] for row in rows if is_data(row) for date in DATE.findall(row[0].text)}
     rollforward = any(re.search(r"inflows|outflows|market impact", c.text, re.I)
                       for row in rows for c in row)
+    column_symbols = defaultdict(set)
+    for row in rows:
+        if is_data(row):
+            for col, value in fields(row[1:]):
+                column_symbols[col].update(ch for ch in value if ch in "%$€£")
+    units = TableUnits(scale, currency, caption, table_units)
+    previous_label = ""
     for i, cells in enumerate(rows):
         if not cells:
             continue
         label = cells[0]
         if not is_data(cells):
+            starts_band = (YEAR.fullmatch(label.text) or QUARTER.fullmatch(label.text) or
+                           MONTH_DAY.search(label.text) or re.match(r"^\(?\s*\$?\s*in\s", label.text, re.I))
+            if body and starts_band and (len(cells) > 1 or (DURATION.search(label.text) and not DATE.search(label.text))):
+                # Another complete header, often following a blank row within the same table.
+                headers.clear()
+                groups.clear()
+                body = False
+                stub_period = row_period = ""
+            if label.start == 0 and MONTH_DAY.search(label.text) and len(cells) > 1:
+                stub_period = re.sub(r"\s*\(in\s+.*", "", label.text, flags=re.I).strip()
             if len(cells) == 1 and DATE.search(label.text) and (body or label.start == 0):
                 row_period = label.text
                 groups.clear()
             elif body or (len(cells) == 1 and label.start == 0 and headers and
-                          not DATE.search(label.text) and not SCALE.search(label.text)):
+                          not MONTH_DAY.search(label.text) and not DURATION.search(label.text) and
+                          not re.match(r"^\(?\s*\$?\s*in\s", label.text, re.I)):
                 if len(cells) == 1:
                     level = indent(label)
                     groups = [(n, v) for n, v in groups if n < level]
@@ -251,6 +343,8 @@ def financial_rows(rows, scale, caption, context_date=""):
                             headers[col] = [c.text]
             else:
                 for c in cells:
+                    if c.text == caption and len(cells) == 1:
+                        continue
                     for col in range(c.start, c.end):
                         headers[col].append(c.text)
             continue
@@ -263,6 +357,9 @@ def financial_rows(rows, scale, caption, context_date=""):
             groups.clear()
             names = []
         path = list(dict.fromkeys([*names, *inferred[i], label.text]))
+        if label.text.casefold() == "diluted" and ":" in previous_label:
+            path.insert(-1, previous_label.split(":")[0])
+        previous_label = label.text
         value_cells = cells[1:]
         if int(label.node.get("rowspan", 1)) > 1 and len(value_cells) > 1:
             sublabel = value_cells[0].text
@@ -274,15 +371,25 @@ def financial_rows(rows, scale, caption, context_date=""):
         last_block = ""
         for col, raw in fields(value_cells):
             column = headers[col]
-            change = any(re.search(r"%\s*change|change\s*(?:in\s*)?%", s, re.I) for s in column)
+            percent_change = any(re.search(r"%\s*change|change\s*(?:in\s*)?%", s, re.I) for s in column)
+            change = percent_change or any(s.casefold() == "change" for s in column)
             context = [row_period, *column] if row_period else column
-            block, period, detail = period_header(context)
+            if stub_period and not any(MONTH_DAY.search(p) or QUARTER.search(p) for p in context):
+                context = [stub_period, *context]
+            block, period, detail = period_header(context, header_years)
+            if DURATION.search(stub_period) and len(header_years) == 1 and DATE.search(stub_period):
+                if re.fullmatch(MONTH, label.text, re.I):
+                    block, period = "Month", label.text + " " + next(iter(header_years))
+                elif re.fullmatch(r"(?:first|second|third|fourth) quarter", label.text, re.I):
+                    block, period = "Quarter", label.text + " " + next(iter(header_years))
             row_duration = DURATION.search(label.text)
             if block == "As of" and row_duration:
                 block = row_duration[0].capitalize()
                 period = block + " " + period.removeprefix("As of ")
             if not block and DATE.search(label.text):
                 block, period, detail = period_header([label.text, *context])
+            if not block and YEAR.fullmatch(label.text) and MONTH_DAY.search(stub_period):
+                block, period, detail = period_header([stub_period, label.text, *column])
             if not block and len(row_years) == 1 and re.fullmatch(MONTH, label.text, re.I):
                 block, period, detail = "Month", label.text + " " + next(iter(row_years)), " ".join(column)
             if not block and context_date:
@@ -301,17 +408,14 @@ def financial_rows(rows, scale, caption, context_date=""):
                 block = block or last_block
                 heading = "Reported change"
             else:
+                if DURATION.search(period) and re.search(r"\bperiod-end\b", " ".join(path), re.I) and DATE.search(period):
+                    period = "As of " + DATE.search(period)[0]
                 heading = " | ".join(x for x in [period, detail] if x) or "Unlabeled column"
             last_block = block or last_block
             if not block:
                 issues[block].add("period")
-            unit_context = " ".join([*path, *column])
-            if "bps" in table_units.lower():
-                unit_context += " basis points"
-            if "shares outstanding" in caption.lower() and not currency:
-                unit_context += " shares outstanding"
-            count_scale = "" if "shares purchased" in detail.lower() or "shares outstanding" in detail.lower() else None
-            value, known_unit = amount_text(raw, unit_context, scale, currency, change, count_scale)
+            as_percent = percent_change or (change and column_symbols[col] == {"%"})
+            value, known_unit = units.render(raw, path, column, detail, column_symbols[col], as_percent)
             if not known_unit:
                 issues[block].add("unit or cell format")
             blocks[block].append(f"{heading}: {value}")

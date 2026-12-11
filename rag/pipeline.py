@@ -1,10 +1,11 @@
 """Retrieval + extraction for one filing and one question.
 
-    python -m rag.pipeline --filing-id ms-20260930 \\
+    python -m rag.pipeline --filing-id ms-20260930 --retriever bm25 \\
         --question "What were Institutional Securities' net revenues for the three months ended September 30, 2026?"
 
-Pass --chunk-ids to skip retrieval and give the model exactly those chunks (useful for demos
-and for testing extraction on its own).
+--retriever picks the search: bm25 (keywords, the default), dense (MiniLM embeddings), bge
+(bge-small embeddings) or hybrid (BM25 + MiniLM). Pass --chunk-ids to skip retrieval and give
+the model exactly those chunks (useful for demos and for testing extraction on its own).
 """
 
 from __future__ import annotations
@@ -15,9 +16,20 @@ import sys
 from pathlib import Path
 
 from rag.extraction import LLM, extract
-from rag.retrieval import DEFAULT_TOP_K, get_retriever, retrieve
+from rag.retrieval import DEFAULT_TOP_K, METHODS, get_retriever, retrieve
 
 CHUNKS_DIR = Path(__file__).resolve().parents[1] / "data" / "chunks"
+DEFAULT_RETRIEVER = "bm25"
+# "none" is the baseline without an LLM (rag/baseline.py), which is not written yet.
+RETRIEVERS = (*METHODS, "none")
+
+
+def check_retriever(retriever: str) -> None:
+    """Raise a clear ValueError for a retriever the pipeline cannot run."""
+    if retriever == "none":
+        raise ValueError('retriever "none" (the baseline without an LLM) is not available yet')
+    if retriever not in METHODS:
+        raise ValueError(f"unknown retriever {retriever!r}: choose from {', '.join(METHODS)}")
 
 
 def chunks_path(filing_id: str, chunks_dir: str | Path = CHUNKS_DIR) -> Path:
@@ -47,22 +59,28 @@ def chunks_by_id(filing_id: str, chunk_ids: list[str], chunks_dir: str | Path = 
 def answer_question(
     filing_id: str,
     question: str,
+    retriever: str = DEFAULT_RETRIEVER,
     k: int = DEFAULT_TOP_K,
     chunk_ids: list[str] | None = None,
     chunks_dir: str | Path = CHUNKS_DIR,
     llm: LLM | None = None,
 ) -> dict:
-    """Run the pipeline. Returns the retrieved chunks and the validated answer."""
+    """Run the pipeline. Returns the ids of the chunks given to the model and the validated answer.
+
+    retriever is one of rag.retrieval.METHODS. With chunk_ids, retrieval is skipped and
+    "retriever" in the result is None.
+    """
+    check_retriever(retriever)
     if chunk_ids:
         chunks = chunks_by_id(filing_id, chunk_ids, chunks_dir)
     else:
-        chunks = retrieve(chunks_path(filing_id, chunks_dir), question, k)
+        chunks = retrieve(chunks_path(filing_id, chunks_dir), question, k, method=retriever)
     answer = extract(company_name(filing_id, chunks_dir), question, chunks, llm=llm)
     return {
         "filing_id": filing_id,
         "question": question,
+        "retriever": None if chunk_ids else retriever,
         "retrieved_chunk_ids": [c["chunk_id"] for c in chunks],
-        "retrieved_chunks": [{"chunk_id": c["chunk_id"], "text": c["text"]} for c in chunks],
         "answer": answer,
     }
 
@@ -71,18 +89,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Answer a question about one filing, citing its evidence.")
     parser.add_argument("--filing-id", required=True, help="e.g. ms-20260930 (reads data/chunks/<id>.jsonl)")
     parser.add_argument("--question", required=True)
+    parser.add_argument("--retriever", choices=RETRIEVERS, default=DEFAULT_RETRIEVER,
+                        help=f"search method (default {DEFAULT_RETRIEVER})")
     parser.add_argument("-k", type=int, default=DEFAULT_TOP_K, help="chunks to retrieve (default 5)")
     parser.add_argument("--chunk-ids", nargs="+", help="skip retrieval and use exactly these chunks")
     parser.add_argument("--chunks-dir", default=CHUNKS_DIR, help="folder holding <filing-id>.jsonl")
     parser.add_argument("--show-chunks", action="store_true", help="also print the chunks given to the model")
     args = parser.parse_args()
+    try:
+        check_retriever(args.retriever)
+    except ValueError as e:
+        parser.error(str(e))
 
-    result = answer_question(args.filing_id, args.question, args.k, args.chunk_ids, args.chunks_dir)
+    result = answer_question(args.filing_id, args.question, retriever=args.retriever, k=args.k,
+                             chunk_ids=args.chunk_ids, chunks_dir=args.chunks_dir)
 
     # Context goes to stderr so stdout stays pure JSON (pipeable into jq or a file).
-    source = "given" if args.chunk_ids else "retrieved"
+    source = "given" if args.chunk_ids else f"retrieved by {result['retriever']}"
     print(f"Chunks {source} ({len(result['retrieved_chunk_ids'])}):", file=sys.stderr)
-    for chunk in result["retrieved_chunks"]:
+    for chunk in chunks_by_id(args.filing_id, result["retrieved_chunk_ids"], args.chunks_dir):
         print(f"  - {chunk['chunk_id']}", file=sys.stderr)
         if args.show_chunks:
             print("      " + chunk["text"].replace("\n", "\n      "), file=sys.stderr)

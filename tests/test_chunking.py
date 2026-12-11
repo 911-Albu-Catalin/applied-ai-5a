@@ -52,6 +52,44 @@ class ChunkingTests(unittest.TestCase):
         self.assertEqual(chunk["review_required"], ["period"])
         self.assertIn("table-001-row-01", chunk["chunk_id"])
 
+    def test_quarter_codes_and_year_band(self):
+        chunks = records("""
+            <h2>Financial highlights</h2><table>
+            <tr><td>(in millions)</td><td colspan="2"></td><td colspan="2">Nine months ended Sep 30,</td></tr>
+            <tr><td></td><td>3Q26</td><td>2Q26</td><td>2026</td><td>2025</td></tr>
+            <tr><td>Expense</td><td>$27,295</td><td>27,316</td><td>81,461</td><td>71,657</td></tr></table>""")
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0]["text"].splitlines()[1:], ["Q3 2026: $27,295 million", "Q2 2026: $27,316 million"])
+        self.assertEqual(chunks[1]["text"].splitlines()[1:], [
+            "Nine months ended Sep 30, 2026: $81,461 million", "Nine months ended Sep 30, 2025: $71,657 million"])
+
+    def test_repeated_headers_units_and_footnotes(self):
+        chunks = records("""
+            <h2>Results</h2><table>
+            <tr><td></td><td colspan="4">Three months ended September 30,</td></tr>
+            <tr><td>(in millions, except employees)</td><td>2026</td><td></td><td>2025</td><td>Change</td></tr>
+            <tr><td>Revenue</td><td>$300</td><td>(e)</td><td>$250</td><td>20%</td></tr>
+            <tr><td>Employees</td><td>11,000</td><td></td><td>10,000</td><td>10</td></tr>
+            <tr><td></td><td colspan="4">Nine months ended September 30,</td></tr>
+            <tr><td>(in millions)</td><td>2026</td><td></td><td>2025</td><td>Change</td></tr>
+            <tr><td>Revenue</td><td>$900</td><td></td><td>$750</td><td>20%</td></tr></table>""")
+        self.assertEqual(len(chunks), 3)
+        self.assertIn("2026: $300 million", chunks[0]["text"])
+        self.assertNotIn("(e)", chunks[0]["text"])
+        self.assertIn("2026: 11,000 employees", chunks[1]["text"])
+        self.assertIn("Reported change: +10%", chunks[1]["text"])
+        self.assertIn("Nine months ended September 30, 2025: $750 million", chunks[2]["text"])
+        self.assertFalse(any(c.get("review_required") for c in chunks))
+
+    def test_period_in_stub_and_metric_in_column(self):
+        chunks = records("""
+            <table><caption>Assets</caption><tr><td></td><td colspan="2">2026</td></tr>
+            <tr><td>Nine months ended September 30, (in millions)</td><td>Domestic</td><td>Foreign</td></tr>
+            <tr><td>Assets under custody (period-end) (in billions):</td></tr>
+            <tr><td>Equity</td><td>$20</td><td>$15</td></tr></table>""")
+        self.assertEqual(chunks[0]["text"].splitlines()[1:], [
+            "As of September 30, 2026 | Domestic: $20 billion", "As of September 30, 2026 | Foreign: $15 billion"])
+
     def test_spanning_body_label(self):
         chunks = records("""
             <h2>Results</h2><table><caption>Fees ($ in millions)</caption>
