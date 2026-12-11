@@ -17,7 +17,9 @@ import os
 import re
 import urllib.request
 from decimal import Decimal
-from typing import Callable
+from typing import Callable, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from rag.evidence import SCALES, normalize_text, parse_evidence
 
@@ -75,6 +77,25 @@ RESPONSE_SCHEMA = {
     "required": ["candidates", "chunk_id", "evidence", "value", "unit", "period", "status", "reason"],
     "additionalProperties": False,
 }
+
+
+class ModelReply(BaseModel):
+    """The model's reply, checked against the same shape as RESPONSE_SCHEMA.
+
+    Every field is required (null where the schema allows it), unknown fields are refused, and
+    types are strict: a value of "10,029" is a string, not a number, just as in the schema.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    candidates: list[str]
+    chunk_id: str | None
+    evidence: str | None
+    value: float | None
+    unit: str | None
+    period: str | None
+    status: Literal["answered", "check_by_hand"]
+    reason: str | None
 
 
 def build_messages(company_name, question, chunks):
@@ -149,16 +170,6 @@ def unit_scale(unit):
     return 1 if re.search(r"usd|\$|dollar", unit) else None
 
 
-def to_number(value):
-    """10029, "10,029", "$10,029" or "(10,029)" -> float; anything else -> None."""
-    text = str(value).replace("$", "").replace(",", "").strip()
-    try:
-        number = float(text.strip("()"))
-    except ValueError:
-        return None
-    return -number if text.startswith("(") else number
-
-
 def periods(text):
     """Period lengths and years named in the text, e.g. ({"three"}, {"2026"})."""
     lengths = {m.lower() for m in re.findall(r"\b(three|six|nine|twelve)[\s-]+months?\b", text, re.I)}
@@ -187,28 +198,29 @@ def check_by_hand(reason):
     return {"status": CHECK_BY_HAND, **{field: None for field in ANSWER_FIELDS}, "reason": reason}
 
 
-def validate(response, question, chunks):
-    """Return the cleaned answer, or check_by_hand with the reason it was rejected."""
-    status = response.get("status")
-    if status == CHECK_BY_HAND:
-        return check_by_hand(response.get("reason") or "model found the evidence insufficient")
-    if status != ANSWERED:
-        return check_by_hand(f"invalid status {status!r}")
+def shape_errors(error: ValidationError):
+    """One line per problem, e.g. "value: Input should be a valid number; candidates: Field required"."""
+    return "; ".join(
+        f"{'.'.join(str(part) for part in e['loc']) or 'reply'}: {e['msg']}"
+        for e in error.errors(include_url=False)
+    )
 
-    missing = [field for field in MODEL_FIELDS if response.get(field) in (None, "")]
+
+def validate(reply: ModelReply, question, chunks):
+    """Return the cleaned answer, or check_by_hand with the reason it was rejected."""
+    if reply.status == CHECK_BY_HAND:
+        return check_by_hand(reply.reason or "model found the evidence insufficient")
+
+    missing = [field for field in MODEL_FIELDS if getattr(reply, field) in (None, "")]
     if missing:
         return check_by_hand(f"answer is missing {', '.join(missing)}")
 
-    value = to_number(response["value"])
-    if value is None:
-        return check_by_hand(f"value {response['value']!r} is not a number")
-
     chunks_by_id = {c["chunk_id"]: c for c in chunks}
-    chunk_id = str(response["chunk_id"]).strip()
+    chunk_id = reply.chunk_id.strip()
     if chunk_id not in chunks_by_id:
         return check_by_hand(f"cited chunk {chunk_id!r} is not one of the retrieved chunks")
 
-    evidence = str(response["evidence"]).strip()
+    evidence = reply.evidence.strip()
     if normalize_text(evidence) not in normalize_text(chunks_by_id[chunk_id]["text"]):
         return check_by_hand(f"evidence is not quoted verbatim from {chunk_id}")
 
@@ -217,18 +229,19 @@ def validate(response, question, chunks):
     if parsed is None:
         return check_by_hand("evidence does not show exactly one dollar amount")
 
-    unit = str(response["unit"]).strip()
+    unit = reply.unit.strip()
     scale = unit_scale(unit)
     if scale is None:
         return check_by_hand(f"model unit {unit!r} is not a dollar amount")
-    shown = f"{response['value']} {unit}"
+    value = int(reply.value) if reply.value.is_integer() else reply.value  # 10029.0 -> 10029
+    shown = f"{value} {unit}"
     if Decimal(str(value)) * scale != parsed["value_usd"]:
         return check_by_hand(f"model value {shown} disagrees with evidence {parsed['value_shown']}")
 
     if parsed["period"] is None:
         return check_by_hand("evidence line has no period label")
 
-    period = str(response["period"]).strip()
+    period = reply.period.strip()
     for label, text in [("evidence", evidence), ("period", period)]:
         clash = period_conflict(question, text)
         if clash:
@@ -253,7 +266,9 @@ def extract(company_name, question, chunks, llm=None):
 
     reply = llm(build_messages(company_name, question, chunks))
     try:
-        response = parse_json_reply(reply)
+        response = ModelReply.model_validate(parse_json_reply(reply))
+    except ValidationError as e:  # a ValueError too, so it must be caught first
+        return check_by_hand(f"model reply has the wrong shape: {shape_errors(e)}")
     except ValueError as e:  # json.JSONDecodeError is a ValueError too
         return check_by_hand(f"could not parse model reply: {e}")
     return validate(response, question, chunks)
