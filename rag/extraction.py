@@ -22,6 +22,7 @@ from typing import Callable, Literal
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from rag.evidence import SCALES, normalize_text, parse_evidence
+from rag.periods import period_mismatch, question_period, text_period
 
 ANSWERED = "answered"
 CHECK_BY_HAND = "check_by_hand"
@@ -170,30 +171,6 @@ def unit_scale(unit):
     return 1 if re.search(r"usd|\$|dollar", unit) else None
 
 
-def periods(text):
-    """Period lengths and years named in the text, e.g. ({"three"}, {"2026"})."""
-    lengths = {m.lower() for m in re.findall(r"\b(three|six|nine|twelve)[\s-]+months?\b", text, re.I)}
-    if re.search(r"\byear\s+ended\b", text, re.I):
-        lengths.add("twelve")
-    years = set(re.findall(r"\b(?:19|20)\d{2}\b", text))
-    return lengths, years
-
-
-def period_conflict(question, text):
-    """Describe a clash between the period in the question and in the text, or None.
-
-    Only a clash when both name a period length (or a year) and they share none, so text
-    that doesn't spell out its period is left to the model.
-    """
-    q_lengths, q_years = periods(question)
-    t_lengths, t_years = periods(text)
-    if q_lengths and t_lengths and not q_lengths & t_lengths:
-        return f"question asks for {'/'.join(sorted(q_lengths))} months, text shows {'/'.join(sorted(t_lengths))} months"
-    if q_years and t_years and not q_years & t_years:
-        return f"question asks for {'/'.join(sorted(q_years))}, text shows {'/'.join(sorted(t_years))}"
-    return None
-
-
 def check_by_hand(reason):
     return {"status": CHECK_BY_HAND, **{field: None for field in ANSWER_FIELDS}, "reason": reason}
 
@@ -208,6 +185,9 @@ def shape_errors(error: ValidationError):
 
 def validate(reply: ModelReply, question, chunks):
     """Return the cleaned answer, or check_by_hand with the reason it was rejected."""
+    asked = question_period(question)  # from the question text only, never from the answer key
+    if asked is None:
+        return check_by_hand("question has no explicit period")
     if reply.status == CHECK_BY_HAND:
         return check_by_hand(reply.reason or "model found the evidence insufficient")
 
@@ -241,11 +221,16 @@ def validate(reply: ModelReply, question, chunks):
     if parsed["period"] is None:
         return check_by_hand("evidence line has no period label")
 
-    period = reply.period.strip()
-    for label, text in [("evidence", evidence), ("period", period)]:
-        clash = period_conflict(question, text)
-        if clash:
-            return check_by_hand(f"{label} period mismatch: {clash}")
+    # The answer's period is the label read from the filing, so it must match the question.
+    mismatch = period_mismatch(asked, text_period(parsed["period"]), parsed["period"])
+    if mismatch:
+        return check_by_hand(f"evidence period mismatch: {mismatch}")
+    # The model's own period label is a cross-check, like its value: checked when it is readable.
+    model_period = text_period(reply.period)
+    if model_period is not None:
+        mismatch = period_mismatch(asked, model_period, reply.period.strip())
+        if mismatch:
+            return check_by_hand(f"model period mismatch: {mismatch}")
 
     return {
         "status": ANSWERED,

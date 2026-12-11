@@ -107,6 +107,36 @@ class ExtractionTests(unittest.TestCase):
                  "evidence": "Three months ended September 30, 2025: $8,523 million"}
         self.assertEqual(run(wrong)["status"], CHECK_BY_HAND)
 
+    def test_question_without_period_is_check_by_hand(self):
+        out = extract("MORGAN STANLEY", "What were Institutional Securities' net revenues last quarter?",
+                      [QUARTERLY], llm=fake_llm(GOOD))
+        self.assertEqual(out["reason"], "question has no explicit period")
+
+    def test_year_to_date_question_checks_the_period_length(self):
+        question = ("What were Institutional Securities' net revenues for the fiscal year to date "
+                    "(January 1, 2026 through September 30, 2026)?")
+        out = extract("MORGAN STANLEY", question, [QUARTERLY, NINE_MONTH], llm=fake_llm(GOOD))
+        self.assertEqual(out["reason"], "evidence period mismatch: question asks for 9 months, text shows 3 months "
+                                        "(Three months ended September 30, 2026)")
+        right = {**GOOD, "value": 31790, "chunk_id": NINE_MONTH["chunk_id"],
+                 "period": "Nine months ended September 30, 2026",
+                 "evidence": "Nine months ended September 30, 2026: $31,790 million"}
+        out = extract("MORGAN STANLEY", question, [QUARTERLY, NINE_MONTH], llm=fake_llm(right))
+        self.assertEqual(out["value_usd"], 31_790_000_000)
+
+    def test_label_with_only_a_year_is_compared_on_length_and_year(self):
+        citi = {"chunk_id": "c-20260930-table-002-row-03-b01",
+                "text": "Citigroup Inc. | Net income (In millions of dollars)\n"
+                        "Third Quarter 2026: $5,420\nThird Quarter 2025: $3,846\nNine Months 2026: $15,013"}
+        reply = {**GOOD, "value": 5420, "unit": "USD millions", "chunk_id": citi["chunk_id"], "period": "Third Quarter 2026",
+                 "evidence": "Third Quarter 2026: $5,420"}
+        out = extract("CITIGROUP INC", QUESTION, [citi], llm=fake_llm(reply))
+        self.assertEqual((out["status"], out["period"]), ("answered", "Third Quarter 2026"))
+
+    def test_model_period_must_match_too(self):
+        out = run({**GOOD, "period": "Nine months ended September 30, 2026"})
+        self.assertIn("model period mismatch", out["reason"])
+
     def test_cited_chunk_must_be_retrieved(self):
         out = run({**GOOD, "chunk_id": "made-up-id"})
         self.assertEqual(out["status"], CHECK_BY_HAND)

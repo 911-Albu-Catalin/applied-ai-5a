@@ -52,7 +52,7 @@ When the evidence is not sufficient, `status` is `check_by_hand`, the answer fie
   "period": null,
   "chunk_id": null,
   "evidence": null,
-  "reason": "evidence period mismatch: question asks for nine months, text shows three months"
+  "reason": "evidence period mismatch: question asks for 9 months, text shows 3 months (Three months ended September 30, 2026)"
 }
 ```
 
@@ -69,6 +69,8 @@ When the evidence is not sufficient, `status` is `check_by_hand`, the answer fie
 | `retrieved_chunk_ids` | list of strings                   | The chunks given to the extraction step, used to measure retrieval              |
 
 `value_usd`, `value_shown` and `period` are read from the `evidence` line in Python, not taken from the model's reply. If the model's value disagrees with the line it cites, the answer becomes `check_by_hand`.
+
+The period is checked in Python too (`rag/periods.py`). `question_period` reads the period from the question text only, and `text_period` reads it from the evidence label, including short labels such as "Third Quarter 2026", "Nine Months 2026" or "Q3 2026". A duration must have the same length and end date, and a balance the same date. A label that gives only a year, as Citigroup's do, is compared on length and year. A question without an explicit period, or a label whose period differs or cannot be read, becomes `check_by_hand`.
 
 ## Download filings from SEC EDGAR
 
