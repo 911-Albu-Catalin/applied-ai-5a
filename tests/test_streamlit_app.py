@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from app.streamlit_app import save_upload
 from rag import pipeline
+from rag.factsheet import fact_sheet_markdown
 
 
 APP = Path(__file__).resolve().parents[1] / "app" / "streamlit_app.py"
@@ -69,11 +70,12 @@ class FilingExplorerTests(unittest.TestCase):
             self.assertEqual(app.selectbox[0].value, path)
 
     def test_chat_and_sheet_survive_reruns(self):
-        evidence = "Sales were $42 million."
-        chunk = {"chunk_id": "sample-p1", "text": evidence,
+        evidence = "Three months ended September 30, 2026: $42 million"
+        chunk = {"chunk_id": "sample-p1", "type": "table_row", "text": f"Sales\n{evidence}",
                  "filing_metadata": {"company_name": "Example Co"}}
+        cover = {"chunk_id": "cover", "text": "For the quarterly period ended September 30, 2026."}
         path = self.folder / "sample.jsonl"
-        path.write_text(json.dumps(chunk), encoding="utf-8")
+        path.write_text(json.dumps(cover) + "\n" + json.dumps(chunk), encoding="utf-8")
         other = self.folder / "z-other.jsonl"
         other.write_text(json.dumps(chunk), encoding="utf-8")
         answer = {"status": "answered", "value": 42, "unit": "USD millions",
@@ -86,26 +88,45 @@ class FilingExplorerTests(unittest.TestCase):
             app = AppTest.from_file(str(APP), default_timeout=20).run()
             app.chat_input[0].set_value("What were sales?").run()
             self.assertFalse(app.exception)
-            self.assertEqual(app.metric[0].value, "42 USD millions")
+            self.assertEqual(app.metric[0].value, "$42 million")
             self.assertIn(evidence, [item.value for item in app.text])
             self.assertEqual(app.code[0].value, "sample-p1")
             app.chat_input[0].set_value("Which quarter?").run()
             self.assertEqual(app.warning[0].value, "Missing quarter")
             app.chat_input[0].set_value("Try again").run()
             self.assertIn("Model offline", app.error[0].value)
+            model.return_value.side_effect = lambda _: json.dumps({"status": "check_by_hand", "reason": "Missing figure"})
             app.button[0].click().run()
-            sheet, markdown = app.session_state["sheets"][(path, "bm25")]
-            self.assertIn(sheet["rows"][0]["reason"], markdown)
-            self.assertEqual(len(app.table), 1)
+            sheet, markdown = app.session_state["fact_sheets"][(path, "bm25")]
+            self.assertEqual(sheet["company"], "Example Co")
+            self.assertIn("Missing figure", markdown)
+            self.assertEqual(len(app.dataframe), 1)
             self.assertEqual(len(app.get("download_button")), 1)
             app.selectbox[0].select(other).run()
             self.assertFalse(app.chat_message)
-            self.assertFalse(app.table)
+            self.assertFalse(app.dataframe)
             app.selectbox[0].select(path).run()
             self.assertEqual(len(app.chat_message), 6)
-            self.assertEqual(len(app.table), 1)
-            self.assertEqual(model.return_value.call_count, 3)
+            self.assertEqual(len(app.dataframe), 1)
+            self.assertEqual(model.return_value.call_count, 3 + len(sheet["rows"]))
             model.assert_called_once()
+
+    def test_baseline_fact_sheet_displays_and_exports_real_filing(self):
+        path = pipeline.CHUNKS_DIR / "ms-20260930.jsonl"
+        with patch("rag.extraction.ChatModel") as model:
+            app = AppTest.from_file(str(APP), default_timeout=30).run()
+            app.selectbox[0].select(path).run()
+            app.selectbox[1].select("none").run()
+            app.button[0].click().run()
+            self.assertFalse(app.exception)
+            sheet, markdown = app.session_state["fact_sheets"][(path, "none")]
+            self.assertEqual(sheet["period_end"], "2026-09-30")
+            answered = next(row for row in sheet["rows"] if row["status"] == "answered")
+            self.assertIn(answered["value_shown"], app.dataframe[0].value["value_shown"].tolist())
+            self.assertIn(answered["chunk_id"], markdown)
+            self.assertEqual(markdown, fact_sheet_markdown(sheet))
+            self.assertEqual(len(app.get("download_button")), 1)
+            model.assert_not_called()
 
     def test_baseline_uses_new_pipeline_interface_without_loading_model(self):
         path = self.folder / "sample.jsonl"

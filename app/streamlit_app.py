@@ -14,16 +14,9 @@ import streamlit as st
 from rag import pipeline
 from rag.chunking import write_filing
 from rag.extraction import ChatModel
+from rag.factsheet import fact_sheet, fact_sheet_markdown
 from rag.retrieval import DEFAULT_TOP_K, get_retriever
 from scripts.download_filings import SecClient, download_filing_html, filing_url
-
-try:
-    from rag.factsheet import fact_sheet, fact_sheet_markdown
-except ModuleNotFoundError as exc:
-    if exc.name != "rag.factsheet":
-        raise
-    from app.factsheet_stub import fact_sheet, fact_sheet_markdown
-
 
 METHODS = ("bm25", "dense", "hybrid", "none")
 
@@ -170,7 +163,7 @@ def main():
     state = st.session_state
     state.setdefault("uploads", [])
     state.setdefault("histories", {})
-    state.setdefault("sheets", {})
+    state.setdefault("fact_sheets", {})
 
     with st.sidebar:
         st.file_uploader("Upload a filing", type=["htm"], key="upload", on_change=select_upload)
@@ -193,16 +186,24 @@ def main():
         return
     st.subheader(path.stem)
     sheet_key = (path, method)
-    if st.button("Generate fact sheet", disabled=not available):
+    if st.button("Generate fact sheet", help="Generate a quarterly fact sheet. Select the none retriever to run without an LLM."):
         try:
             with st.spinner("Generating fact sheet…"):
-                sheet = fact_sheet(path.stem, retriever=method, chunks_dir=path.parent)
-                state.sheets[sheet_key] = sheet, fact_sheet_markdown(sheet)
-        except (OSError, HTTPException, RuntimeError, ValueError) as exc:
+                sheet = fact_sheet(path.stem, retriever=method, chunks_dir=path.parent,
+                                   llm=None if method == "none" else load_model())
+                state.fact_sheets[sheet_key] = sheet, fact_sheet_markdown(sheet)
+        except (OSError, HTTPException, RuntimeError, ValueError, ImportError) as exc:
             st.error(f"Could not generate the fact sheet. {exc}")
-    if sheet_key in state.sheets:
-        sheet, markdown = state.sheets[sheet_key]
-        st.table(sheet["rows"])
+    if sheet_key in state.fact_sheets:
+        sheet, markdown = state.fact_sheets[sheet_key]
+        st.caption(f"{sheet['company']} · Quarter ended {sheet['period_end']}")
+        for note in sheet["assumptions"]:
+            st.caption(note)
+        st.dataframe(sheet["rows"], hide_index=True,
+                     column_order=("metric", "period", "value_shown", "status", "reason", "evidence", "chunk_id"),
+                     column_config={"metric": "Metric", "period": "Period", "value_shown": "Reported value",
+                                    "status": "Status", "reason": "Reason", "evidence": "Quoted evidence",
+                                    "chunk_id": "Source chunk"})
         st.download_button("Download Markdown", markdown, f"{path.stem}-{method}.md",
                            mime="text/markdown")
 

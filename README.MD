@@ -81,7 +81,9 @@ python -m streamlit run app/streamlit_app.py
 
 Select a filing in the sidebar or upload an SEC filing as an `.htm` file. Uploads and their chat histories belong to the current session. Select **bm25** and ask a question such as “What were Morgan Stanley's consolidated net revenues for the three months ended September 30, 2026?” with `ms-20260930` selected. Each answer includes the supporting quote and its chunk ID, or a reason to check the filing by hand.
 
-BM25 chat uses the OpenAI-compatible endpoint in `LLM_BASE_URL` (default `http://localhost:1234/v1`). Set `LLM_MODEL` to choose a model and `LLM_API_KEY` if the endpoint requires one. The sidebar labels pending retrieval modes. Until the fact-sheet backend lands, **Generate fact sheet** displays a placeholder row and lets you download it as Markdown.
+Choose a 10-Q filing and click **Generate fact sheet** to see its reported figures by metric and period, with supporting evidence or the reason a figure needs checking. **Download Markdown** exports the same sheet. Select the **none** retriever to generate a fact sheet locally without an LLM.
+
+The **bm25**, **dense**, and **hybrid** modes use the OpenAI-compatible endpoint in `LLM_BASE_URL` (default `http://localhost:1234/v1`). Set `LLM_MODEL` to choose a model and `LLM_API_KEY` if the endpoint requires one.
 
 To import by URL, set your SEC contact header in Streamlit secrets (locally in `.streamlit/secrets.toml`) or in the `SEC_USER_AGENT` environment variable. Replace the example with your own contact details.
 
