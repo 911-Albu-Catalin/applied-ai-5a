@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+import sys
 from http.client import HTTPException
 from inspect import signature
 from pathlib import Path, PureWindowsPath
@@ -10,6 +11,11 @@ from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 
 import streamlit as st
+
+# The Streamlit launcher adds app/ to the import path. The shared packages live one level up.
+PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 from rag import pipeline
 from rag.chunking import write_filing
@@ -159,6 +165,12 @@ def show_turn(turn):
 
 def main():
     st.set_page_config(page_title="Filing explorer")
+    try:
+        for key in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
+            if key in st.secrets:
+                os.environ[key] = st.secrets[key]
+    except FileNotFoundError:
+        pass  # Local runs can use environment variables without a secrets file.
     st.title("Filing explorer")
     state = st.session_state
     state.setdefault("uploads", [])

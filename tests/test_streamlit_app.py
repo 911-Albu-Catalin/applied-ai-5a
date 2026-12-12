@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from io import BytesIO
@@ -45,6 +46,31 @@ class FilingExplorerTests(unittest.TestCase):
         self.assertIn("Sales were 17.", other.read_text(encoding="utf-8"))
         with self.assertRaisesRegex(ValueError, "No visible evidence"):
             save_upload(upload("quarter one.htm", "<html></html>"), self.folder)
+
+    def test_hosted_secrets_reach_first_chat_request(self):
+        question = "What were net revenues on the consolidated income statement for the three months ended September 30, 2026?"
+        evidence = "Three months ended September 30, 2026: $20,338 million"
+        reply = {"candidates": [evidence], "chunk_id": "ms-20260930-table-175-row-15-b01",
+                 "evidence": evidence, "value": 20338, "unit": "USD millions",
+                 "period": "Three months ended September 30, 2026", "status": "answered", "reason": None}
+        settings = {"LLM_API_KEY": "test-key", "LLM_BASE_URL": "https://example.invalid/v1",
+                    "LLM_MODEL": "test-model"}
+        with patch.dict(os.environ, dict.fromkeys(settings, "stale")), \
+                patch("rag.extraction.ChatModel.post", autospec=True) as post:
+            post.return_value = {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            app = AppTest.from_file(str(APP), default_timeout=30)
+            app.secrets.update(settings)
+            app.run()
+            app.selectbox[0].select(pipeline.CHUNKS_DIR / "ms-20260930.jsonl").run()
+            post.assert_not_called()
+            app.chat_input[0].set_value(question).run()
+            self.assertFalse(app.exception)
+            post.assert_called_once()
+            client, route, payload = post.call_args.args
+            self.assertEqual((client.api_key, client.base_url), ("test-key", "https://example.invalid/v1"))
+            self.assertEqual((route, payload["model"]), ("/chat/completions", "test-model"))
+            self.assertEqual(app.metric[0].value, "$20,338 million")
+            self.assertEqual(app.code[0].value, reply["chunk_id"])
 
     def test_sec_import_selects_filing_and_reuses_session_copy(self):
         address = "https://www.sec.gov/Archives/edgar/data/123/456/sample.html"

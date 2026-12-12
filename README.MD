@@ -71,20 +71,32 @@ When the evidence is not sufficient, `status` is `check_by_hand`, the answer fie
 
 Python reads the amount, unit, and period from the cited evidence and checks them against the model’s reply. For diluted EPS, the row or sentence must identify diluted earnings per share. A table’s “dollars in millions, except per share data” heading leaves EPS unscaled. A disagreement returns `check_by_hand`.
 
-## Run the filing explorer
+## Run the app / live URL
 
-From the repository root, use the same Python environment for both commands.
+**Live URL** · Pending first deployment.
+
+To run locally, use Python 3.12 and run both commands from the repository root.
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m streamlit run app/streamlit_app.py
 ```
 
-Select a filing in the sidebar or upload an SEC filing as an `.htm` file. Uploads and their chat histories belong to the current session. Select **bm25** and ask a question such as “What were Morgan Stanley's consolidated net revenues for the three months ended September 30, 2026?” with `ms-20260930` selected. Each answer includes the supporting quote and its chunk ID, or a reason to check the filing by hand.
+Select a filing in the sidebar or upload an SEC filing as an `.htm` file. Uploads and their chat histories belong to the current session. To try the bundled Morgan Stanley filing, select **ms-20260930** and **bm25**, then ask “What were net revenues on the consolidated income statement for the three months ended September 30, 2026?” Each answer includes the supporting quote and its chunk ID, or a reason to check the filing by hand.
 
 Choose a 10-Q filing and click **Generate fact sheet** to see its reported figures by metric and period, with supporting evidence or the reason a figure needs checking. **Download Markdown** exports the same sheet. Select the **none** retriever to generate a fact sheet locally without an LLM.
 
 The **bm25**, **dense**, and **hybrid** modes use the OpenAI-compatible endpoint in `LLM_BASE_URL` (default `http://localhost:1234/v1`). Set `LLM_MODEL` to choose a model and `LLM_API_KEY` if the endpoint requires one.
+
+For Streamlit Community Cloud, select repository `911-Albu-Catalin/applied-ai-5a`, branch `main`, and entry point `app/streamlit_app.py`. In **Advanced settings**, choose Python **3.12** and enter these values under **Secrets**, replacing the placeholder with your team's private OpenAI key.
+
+```toml
+LLM_API_KEY = "your-openai-api-key"
+LLM_BASE_URL = "https://api.openai.com/v1"
+LLM_MODEL = "gpt-5.4-mini"
+```
+
+To check the deployment, run the Morgan Stanley question above with **bm25**. The cited line should show **$20,338 million** for the three months ended September 30, 2026.
 
 To import by URL, set your SEC contact header in Streamlit secrets (locally in `.streamlit/secrets.toml`) or in the `SEC_USER_AGENT` environment variable. Replace the example with your own contact details.
 
