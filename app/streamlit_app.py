@@ -16,6 +16,10 @@ import streamlit as st
 PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+# Streamlit hot-reloads only modules under app/ or on PYTHONPATH: list the root so edits to
+# rag/, scripts/ and evaluation/ are re-imported on the next rerun instead of served stale.
+if PROJECT_ROOT not in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [PROJECT_ROOT, os.environ.get("PYTHONPATH")]))
 
 from rag import pipeline
 from rag.chunking import write_filing
