@@ -281,8 +281,11 @@ class DevFilingTests(unittest.TestCase):
             chunks = load_chunks(ROOT / "data" / "chunks" / f"{record['filing_id']}.jsonl")
             result = baseline.answer(record["filing_id"], record["question"], chunks)["answer"]
             with self.subTest(question_id=record["question_id"]):
-                self.assertEqual(result["status"], ANSWERED, result["reason"])
-                self.assertEqual(result["value_usd"], int(record["expected_value"]))
+                if record.get("answerable", True):
+                    self.assertEqual(result["status"], ANSWERED, result["reason"])
+                    self.assertEqual(result["value_usd"], int(record["expected_value"]))
+                else:
+                    self.assertEqual(result["status"], CHECK_BY_HAND)
 
 
 if __name__ == "__main__":

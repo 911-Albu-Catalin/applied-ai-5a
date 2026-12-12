@@ -68,9 +68,20 @@ class GeneratorTests(unittest.TestCase):
                        + fact("i", "0", cash) + fact("prior", "22", cash)
                        + fact(value="-11.25", concept="RevenuesNetOfInterestExpense"), others)
         output, count, skips = generate(self.manifest, "test")
-        self.assertEqual((count, skips), (5, []))
+        self.assertEqual((count, skips), (7, []))
         original = output.read_bytes()
-        income, balance, revenue, parent_income, assets = map(json.loads, original.splitlines())
+        income, balance, revenue, parent_income, assets, period, metric = map(json.loads, original.splitlines())
+        for rule, row in (("period", period), ("metric", metric)):
+            self.assertIs(row["answerable"], False)
+            self.assertIsNone(row["expected_value"])
+            self.assertEqual(row["unanswerable_reason"], f"{rule} not reported")
+            self.assertTrue(row["question_id"].endswith(f"-unanswerable-{rule}"))
+            self.assertNotIn("context_id", row)
+            self.assertNotIn("context_ids", row)
+        self.assertEqual(period["xbrl_concept"], income["xbrl_concept"])
+        self.assertNotIn("xbrl_concept", metric)
+        self.assertEqual(period["start_date"], "2026-04-01")
+        self.assertEqual(metric["start_date"], "2026-07-01")
         self.assertEqual(parent_income["expected_value"], "20")
         self.assertEqual(assets["expected_value"], "500000000")
         self.assertEqual(revenue["question"], "What were Morgan Stanley’s consolidated net revenues "
@@ -93,8 +104,8 @@ class GeneratorTests(unittest.TestCase):
     def test_repeated_facts_and_equivalent_contexts(self):
         self.write_xml(fact("other-q", "125000000.00") + fact() * 2, context("other-q", Q))
         output, count, _ = generate(self.manifest, "test")
-        self.assertEqual(count, 1)
-        row = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(count, 3)
+        row = json.loads(output.read_bytes().splitlines()[0])
         self.assertEqual(row["expected_value"], "125000000")
         self.assertEqual(row["context_ids"], ["other-q", "q"])
         self.assertIn(row["context_id"], row["context_ids"])
@@ -105,7 +116,8 @@ class GeneratorTests(unittest.TestCase):
                        + fact(concept="RevenuesNetOfInterestExpense", unit="bad")
                        + fact("missing", concept="RevenuesNetOfInterestExpense"), context("other-q", Q))
         output, count, skips = generate(self.manifest, "test")
-        self.assertEqual((count, output.read_bytes()), (0, b""))
+        self.assertEqual(count, 1)
+        self.assertEqual(json.loads(output.read_bytes())["unanswerable_reason"], "metric not reported")
         self.assertIn("125000000 (q)", skips[0])
         self.assertIn("150000000 (other-q)", skips[0])
         self.assertIn("no non-nil", skips[1])
@@ -133,6 +145,68 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ms-20260930.*no report tables"):
             generate(self.manifest, "test")
 
+    def unanswerables(self):
+        rows, _ = filing_answers(self.filing, self.directory)
+        return {r["unanswerable_reason"]: r for r in rows if r.get("answerable") is False}
+
+    def test_segment_context_alone_vetoes_period_then_html_vetoes_fallback(self):
+        self.write_xml(fact(), context("half", Q.replace("07-01", "04-01"),
+                                      segment="<segment><member/></segment>"))
+        self.assertEqual(self.unanswerables()["period not reported"]["end_date"], "2023-09-30")
+        (self.directory / "report.htm").write_text("<p>Third quarter of 2023</p><table><tr><td>Report</td></tr></table>")
+        self.assertNotIn("period not reported", self.unanswerables())
+
+    def test_table_chunk_alone_vetoes_period(self):
+        self.write_xml(fact())
+        self.filing["chunks"] = "chunks.jsonl"
+        for text, expected in (("6 MONTHS ENDED\nSept. 30, 2026", "2023-09-30"),
+                               ("Six and nine months ended September 30, 2025 and 2026", "2023-09-30"),
+                               ("April 1, 2026 through September 30, 2026", "2023-09-30"),
+                               ("April 1 – September 30, 2026", "2023-09-30"),
+                               ("Deposits within 6 months\nAs of September 30, 2026", "2026-09-30")):
+            with self.subTest(text=text):
+                row = {"type": "table_row", "filing_id": SAMPLE["filing_id"], "text": text}
+                (self.directory / "chunks.jsonl").write_text(json.dumps(row))
+                self.assertEqual(self.unanswerables()["period not reported"]["end_date"], expected)
+
+    def test_foreign_metric_checks_all_facts_members_and_html(self):
+        member = '<segment><explicitMember dimension="g:ProductAxis">g:ElectricityMember</explicitMember></segment>'
+        prior = context("prior", Q.replace("2026", "2025"), segment=member)
+        extension = '<b:ElectricitySales xmlns:b="urn:bank" contextRef="prior" xsi:nil="true"/>'
+        for facts, expected in ((extension, False), (fact("prior", concept="Revenues"), False),
+                                (fact(concept="Revenues"), True)):
+            with self.subTest(facts=facts):
+                self.write_xml(facts, prior)
+                self.assertEqual("metric not reported" in self.unanswerables(), expected)
+        (self.directory / "report.htm").write_text("<p>Revenue from electricity sales</p><table><tr><td>1</td></tr></table>")
+        self.assertNotIn("metric not reported", self.unanswerables())
+
+    def test_net_interest_income_rule_is_issuer_specific(self):
+        self.filing["cik"] = "0001296445"
+        xml = self.directory / "report.xml"
+        for concept, expected in (("NetIncomeLoss", True), ("InterestIncomeExpenseNet", False)):
+            self.write_xml(fact(concept=concept))
+            xml.write_text(xml.read_text().replace(SAMPLE["cik"], self.filing["cik"]))
+            self.assertEqual("metric not reported" in self.unanswerables(), expected)
+        self.filing["cik"] = "0000000001"
+        self.write_xml(fact())
+        xml.write_text(xml.read_text().replace(SAMPLE["cik"], self.filing["cik"]))
+        self.assertNotIn("metric not reported", self.unanswerables())
+
+    def test_invalid_configured_chunks_preserve_previous_key(self):
+        self.write_xml(fact())
+        output, _, _ = generate(self.manifest, "test")
+        original = output.read_bytes()
+        self.manifest.write_text(json.dumps([dict(self.filing, chunks="chunks.jsonl")]))
+        for content in (None, "", "{", '{"text":"Report","type":"paragraph","filing_id":"wrong"}',
+                        '{"text":"","type":"paragraph","filing_id":"ms-20260930"}'):
+            with self.subTest(content=content):
+                if content is not None:
+                    (self.directory / "chunks.jsonl").write_text(content)
+                with self.assertRaisesRegex(ValueError, SAMPLE["filing_id"]):
+                    generate(self.manifest, "test")
+                self.assertEqual(output.read_bytes(), original)
+
     def test_first_quarter_does_not_repeat_year_to_date_question(self):
         periods = reporting_periods({"fiscal_year_start": "2025-11-02"},
                                     date(2025, 11, 2), date(2026, 1, 31))
@@ -148,9 +222,11 @@ class FilingAcceptanceTests(unittest.TestCase):
         filing = next(f for f in filings if f["filing_id"] == filing_id)
         rows, skips = filing_answers(filing, directory)
         self.assertEqual(skips, [])
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(len({r["question_id"] for r in rows}), 12)
+        self.assertEqual(len({r["question"] for r in rows}), 12)
+        rows = [r for r in rows if r.get("answerable", True)]
         self.assertEqual(len(rows), 10)
-        self.assertEqual(len({r["question_id"] for r in rows}), 10)
-        self.assertEqual(len({r["question"] for r in rows}), 10)
         year = int(filing["quarter_end"][:4])
         expected = {}
         for concept, (current, comparison) in amounts_in_millions.items():
