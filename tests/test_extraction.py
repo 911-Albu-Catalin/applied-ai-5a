@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest import mock
 
-from rag.extraction import (CHECK_BY_HAND, MODEL_FIELDS, RESPONSE_SCHEMA, ModelReply, build_messages, extract,
+from rag.extraction import (ANSWERED, CHECK_BY_HAND, MODEL_FIELDS, RESPONSE_SCHEMA, ModelReply, build_messages, extract,
                             parse_json_reply)
 from rag.pipeline import answer_question
 
@@ -256,9 +256,15 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(result["retriever"], retriever)
             self.assertEqual(result["answer"], ANSWER)
 
-    def test_baseline_retriever_is_not_available_yet(self):
-        with self.assertRaisesRegex(ValueError, 'retriever "none" .* not available yet'):
-            answer_question("ms-20260930", QUESTION, retriever="none", llm=fake_llm(GOOD))
+    def test_none_retriever_runs_the_baseline_without_search_or_llm(self):
+        def no_llm(messages):
+            raise AssertionError("the baseline must not call the LLM")
+        with mock.patch("rag.pipeline.retrieve") as search:
+            result = answer_question("ms-20260930", QUESTION, retriever="none", llm=no_llm)
+        search.assert_not_called()
+        self.assertEqual(result["retriever"], "none")
+        self.assertLessEqual(len(result["retrieved_chunk_ids"]), 5)
+        self.assertIn(result["answer"]["status"], (ANSWERED, CHECK_BY_HAND))
 
     def test_unknown_retriever_is_refused(self):
         with self.assertRaisesRegex(ValueError, "unknown retriever 'bm52'"):

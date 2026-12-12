@@ -204,12 +204,12 @@ class RunTests(unittest.TestCase):
             self.assertEqual(len(asked), 2)  # rescoring did not ask the pipeline again
 
     def test_pipeline_uses_the_chosen_retriever(self):
-        for retriever in ("bm25", "dense", "hybrid"):
+        for retriever in ("bm25", "dense", "hybrid", "none"):
             self.assertEqual(pipeline_for(retriever).keywords, {"retriever": retriever})
 
-    def test_baseline_is_refused_before_the_run(self):
-        with self.assertRaisesRegex(SystemExit, "not available yet"):
-            pipeline_for("none")
+    def test_unknown_retriever_is_refused_before_the_run(self):
+        with self.assertRaisesRegex(SystemExit, "unknown retriever"):
+            pipeline_for("bm52")
 
 
 if __name__ == "__main__":

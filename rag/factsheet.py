@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 
 from evaluation.generate import METRICS, display_date, reporting_periods
-from rag import baseline
 from rag.extraction import ANSWER_FIELDS, ChatModel, check_by_hand
 from rag.pipeline import (
     CHUNKS_DIR,
@@ -136,9 +135,9 @@ def answer_all(filing_id: str, questions: list[str], retriever: str, chunks_dir:
     requests (LM Studio answers "Context size has been exceeded" with 4 at once).
     """
     if retriever == "none":
-        # The pipeline does not route "none" to the baseline yet, so call it directly. No LLM, no pool.
-        chunks = load_chunks(chunks_path(filing_id, chunks_dir))
-        return [baseline.answer(filing_id, q, chunks)["answer"] for q in questions]
+        # The baseline makes no LLM calls, so a thread pool would only add overhead.
+        return [answer_question(filing_id, q, retriever="none", chunks_dir=chunks_dir)["answer"]
+                for q in questions]
 
     def ask(question):
         return _ask(filing_id, question, retriever, chunks_dir, llm)

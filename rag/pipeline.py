@@ -4,7 +4,8 @@
         --question "What were Institutional Securities' net revenues for the three months ended September 30, 2026?"
 
 --retriever picks the search: bm25 (keywords, the default), dense (MiniLM embeddings), bge
-(bge-small embeddings) or hybrid (BM25 + MiniLM). Pass --chunk-ids to skip retrieval and give
+(bge-small embeddings), hybrid (BM25 + MiniLM) or none (the rule-based baseline in
+rag/baseline.py: no search, no LLM). Pass --chunk-ids to skip retrieval and give
 the model exactly those chunks (useful for demos and for testing extraction on its own).
 """
 
@@ -15,21 +16,20 @@ import json
 import sys
 from pathlib import Path
 
+from rag import baseline
 from rag.extraction import LLM, extract
 from rag.retrieval import DEFAULT_TOP_K, METHODS, get_retriever, retrieve
 
 CHUNKS_DIR = Path(__file__).resolve().parents[1] / "data" / "chunks"
 DEFAULT_RETRIEVER = "bm25"
-# "none" is the baseline without an LLM (rag/baseline.py), which is not written yet.
+# "none" is the baseline without an LLM (rag/baseline.py): it scans every table row itself.
 RETRIEVERS = (*METHODS, "none")
 
 
 def check_retriever(retriever: str) -> None:
     """Raise a clear ValueError for a retriever the pipeline cannot run."""
-    if retriever == "none":
-        raise ValueError('retriever "none" (the baseline without an LLM) is not available yet')
-    if retriever not in METHODS:
-        raise ValueError(f"unknown retriever {retriever!r}: choose from {', '.join(METHODS)}")
+    if retriever not in RETRIEVERS:
+        raise ValueError(f"unknown retriever {retriever!r}: choose from {', '.join(RETRIEVERS)}")
 
 
 def chunks_path(filing_id: str, chunks_dir: str | Path = CHUNKS_DIR) -> Path:
@@ -67,10 +67,14 @@ def answer_question(
 ) -> dict:
     """Run the pipeline. Returns the ids of the chunks given to the model and the validated answer.
 
-    retriever is one of rag.retrieval.METHODS. With chunk_ids, retrieval is skipped and
-    "retriever" in the result is None.
+    retriever is one of RETRIEVERS. With chunk_ids, retrieval is skipped and "retriever" in
+    the result is None. retriever="none" runs the baseline over the whole filing (no LLM;
+    k, chunk_ids and llm are ignored) and lists its top candidate rows as retrieved_chunk_ids.
     """
     check_retriever(retriever)
+    if retriever == "none":
+        all_chunks = get_retriever(chunks_path(filing_id, chunks_dir)).chunks
+        return baseline.answer(filing_id, question, all_chunks)
     if chunk_ids:
         chunks = chunks_by_id(filing_id, chunk_ids, chunks_dir)
     else:
