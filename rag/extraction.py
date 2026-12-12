@@ -16,10 +16,11 @@ import json
 import os
 import re
 import urllib.request
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Callable
 
-from rag.evidence import SCALES, normalize_text, parse_evidence
+from rag.baseline import label_period, period_matches, question_period
+from rag.evidence import DILUTED_EPS, SCALES, normalize_text, parse_evidence, parsed_amount
 
 ANSWERED = "answered"
 CHECK_BY_HAND = "check_by_hand"
@@ -131,7 +132,7 @@ def parse_json_reply(text):
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end < start:
         raise ValueError("reply contains no JSON object")
-    return json.loads(text[start:end + 1])
+    return json.loads(text[start:end + 1], parse_float=Decimal)
 
 
 def unit_scale(unit):
@@ -141,7 +142,7 @@ def unit_scale(unit):
     no currency, since such a value cannot be compared with value_usd.
     """
     unit = str(unit).lower()
-    if re.search(r"%|percent|per\s+(?:\w+\s+)?share|shares|basis\s+points?|bps", unit):
+    if re.search(r"%|percent|per\s+(?:\w+\s+)?share|/\s*share|shares|basis\s+points?|bps", unit):
         return None
     scale = re.search(r"\b(thousand|million|billion|trillion)s?\b", unit)
     if scale:
@@ -150,13 +151,15 @@ def unit_scale(unit):
 
 
 def to_number(value):
-    """10029, "10,029", "$10,029" or "(10,029)" -> float; anything else -> None."""
+    """Read an exact finite decimal, accepting currency formatting and accounting negatives."""
     text = str(value).replace("$", "").replace(",", "").strip()
     try:
-        number = float(text.strip("()"))
-    except ValueError:
+        number = Decimal(text.strip("()"))
+    except InvalidOperation:
         return None
-    return -number if text.startswith("(") else number
+    if not number.is_finite():
+        return None
+    return number.copy_negate() if text.startswith("(") else number
 
 
 def periods(text):
@@ -213,20 +216,32 @@ def validate(response, question, chunks):
         return check_by_hand(f"evidence is not quoted verbatim from {chunk_id}")
 
     # From here on the figure comes from the quoted line, not from the model.
-    parsed = parse_evidence(evidence, chunks_by_id[chunk_id])
+    diluted_eps = bool(DILUTED_EPS.search(question))
+    parsed = parse_evidence(evidence, chunks_by_id[chunk_id], diluted_eps=diluted_eps)
     if parsed is None:
+        if diluted_eps:
+            return check_by_hand("evidence does not show one diluted earnings per share amount")
         return check_by_hand("evidence does not show exactly one dollar amount")
 
     unit = str(response["unit"]).strip()
-    scale = unit_scale(unit)
+    if diluted_eps:
+        if not re.fullmatch(r"(?:USD|\$|(?:US )?dollars?)\s*(?:/\s*shares?|per\s+(?:common\s+)?share)", unit, re.I):
+            return check_by_hand(f"model unit {unit!r} is not USD per share")
+        scale = 1
+    else:
+        scale = unit_scale(unit)
     if scale is None:
         return check_by_hand(f"model unit {unit!r} is not a dollar amount")
     shown = f"{response['value']} {unit}"
-    if Decimal(str(value)) * scale != parsed["value_usd"]:
+    if (value if scale == 1 else value * scale) != parsed_amount(parsed):
         return check_by_hand(f"model value {shown} disagrees with evidence {parsed['value_shown']}")
 
     if parsed["period"] is None:
         return check_by_hand("evidence line has no period label")
+    if diluted_eps:
+        requested = question_period(question)
+        if requested and not period_matches(requested, label_period(parsed["period"])):
+            return check_by_hand("diluted EPS evidence period does not match the requested period")
 
     period = str(response["period"]).strip()
     for label, text in [("evidence", evidence), ("period", period)]:
@@ -236,9 +251,7 @@ def validate(response, question, chunks):
 
     return {
         "status": ANSWERED,
-        "value_usd": parsed["value_usd"],
-        "value_shown": parsed["value_shown"],
-        "period": parsed["period"],
+        **parsed,
         "chunk_id": chunk_id,
         "evidence": evidence,
         "reason": None,

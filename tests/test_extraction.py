@@ -66,6 +66,24 @@ def run(reply, chunks=(QUARTERLY, NINE_MONTH)):
 
 
 class ExtractionTests(unittest.TestCase):
+    def test_diluted_eps_uses_decimal_value_and_checks_metric_unit_and_period(self):
+        question = "What were Acme’s diluted earnings per share for the three months ended September 30, 2026?"
+        line = "Three months ended September 30, 2026: $2.80 per share"
+        chunk = {"type": "table_row", "chunk_id": "eps", "text": "Income statement | Earnings per share > Diluted\n" + line}
+        reply = {**GOOD, "value": 2.8, "unit": "USD per share", "chunk_id": "eps", "evidence": line}
+
+        def ask(q=question, c=chunk, **changes):
+            return extract("Acme", q, [c], llm=fake_llm({**reply, **changes}))
+
+        result = ask()
+        self.assertEqual((result["status"], result["value"], result["unit"], result["value_usd"]),
+                         ("answered", "2.80", "USD/shares", None))
+        for out in [ask(unit="USD"), ask(value=2.81), ask(q=QUESTION),
+                    ask(q="What were diluted EPS for the fiscal year to date (January 1, 2026 through September 30, 2026)?"),
+                    ask(c={**chunk, "text": chunk["text"].replace("> Diluted", "> Basic")}),
+                    ask(c={**chunk, "text": "Non-GAAP measures | " + chunk["text"]})]:
+            self.assertEqual(out["status"], CHECK_BY_HAND)
+
     def test_valid_answer_passes(self):
         self.assertEqual(run(GOOD), ANSWER)
 
@@ -137,6 +155,7 @@ class ExtractionTests(unittest.TestCase):
     def test_unit_must_be_a_dollar_amount(self):
         out = run({**GOOD, "unit": "USD per share"})
         self.assertEqual(out["reason"], "model unit 'USD per share' is not a dollar amount")
+        self.assertEqual(run({**GOOD, "unit": "USD/share"})["status"], CHECK_BY_HAND)
 
     def test_evidence_without_one_dollar_amount(self):
         out = run({**GOOD, "value": 18, "unit": "percent", "evidence": "Reported change: +18%"})

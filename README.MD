@@ -59,7 +59,8 @@ When the evidence is not sufficient, `status` is `check_by_hand`, the answer fie
 | Field                 | Type                              | Meaning                                                                         |
 | --------------------- | --------------------------------- | ------------------------------------------------------------------------------- |
 | `status`              | `"answered"` or `"check_by_hand"` | Whether the pipeline gives a figure                                             |
-| `value_usd`           | integer                           | The figure in plain US dollars, compared with the answer key's `expected_value` |
+| `value_usd`           | integer or null                   | The figure in whole US dollars. Diluted EPS answers set this field to `null`.   |
+| `value`, `unit`       | strings on answered EPS questions | Exact decimal dollars per share and the unit `USD/shares`. For example, `"value": "2.80"`. |
 | `value_shown`         | string                            | The figure as printed in the filing, for display                                |
 | `period`              | string                            | The period label as printed in the filing                                       |
 | `chunk_id`            | string                            | The chunk that contains the evidence                                            |
@@ -68,7 +69,7 @@ When the evidence is not sufficient, `status` is `check_by_hand`, the answer fie
 | `retriever`           | string                            | `bm25`, `dense`, `hybrid`, or `none` for the baseline without an LLM            |
 | `retrieved_chunk_ids` | list of strings                   | The chunks given to the extraction step, used to measure retrieval              |
 
-`value_usd`, `value_shown` and `period` are read from the `evidence` line in Python, not taken from the model's reply. If the model's value disagrees with the line it cites, the answer becomes `check_by_hand`.
+Python reads the amount, unit, and period from the cited evidence and checks them against the model’s reply. For diluted EPS, the row or sentence must identify diluted earnings per share. A table’s “dollars in millions, except per share data” heading leaves EPS unscaled. A disagreement returns `check_by_hand`.
 
 ## Download filings from SEC EDGAR
 
@@ -116,9 +117,9 @@ py -m evaluation.generate --manifest evaluation/filings.json --split dev
 py -m evaluation.generate --manifest evaluation/filings.json --split test
 ```
 
-The generator writes one JSONL record per eligible metric and period to `evaluation/answer_keys/dev.jsonl` or `test.jsonl`. Each record contains the question, stable question and filing IDs, an exact base-USD amount as a decimal string, the relevant dates, and the XBRL concept and context ID. Use `context_ids` when present to trace equivalent contexts. A conflict skips the affected question and prints the candidate values and context IDs to standard error. A missing input file fails the run before the previous key is replaced.
+The generator writes one JSONL record per eligible metric and period to `evaluation/answer_keys/dev.jsonl` or `test.jsonl`. Each record contains the question, stable question and filing IDs, an exact decimal string in `expected_value`, its unit, the relevant dates, and the XBRL concept and context ID. Dollar totals use `USD`. Diluted EPS uses `us-gaap:EarningsPerShareDiluted` and requires an XBRL unit with USD in the numerator and shares in the denominator. Use `context_ids` when present to trace equivalent contexts. A conflict skips the affected question and prints the candidate values and context IDs to standard error. A missing input file fails the run before the previous key is replaced.
 
-Each Morgan Stanley filing supplies ten questions. The generator asks about consolidated net income, net income attributable to Morgan Stanley, and net revenues for both the quarter and fiscal year to date. It also asks about cash and cash equivalents and total assets at quarter-end and the previous fiscal year-end. The optional manifest field `fiscal_year_start` enables these comparison periods. When the fiscal year begins with the requested quarter, the generator asks each income statement question once.
+The development set contains 16 questions from Morgan Stanley. Each Morgan Stanley filing supplies eight income statement questions covering consolidated net income, parent-company net income, net revenues, and diluted earnings per share for the quarter and fiscal year to date. Eight balance sheet questions cover cash and cash equivalents, total assets, total liabilities, and stockholders’ equity attributable to the parent company at quarter-end and the previous fiscal year-end. Parent equity uses `us-gaap:StockholdersEquity` and excludes noncontrolling interests. The optional manifest field `fiscal_year_start` enables the comparison periods. When the fiscal year begins with the requested quarter, the generator asks each income statement question once.
 
 The wording uses `{company}`, `{metric}`, and `{period}` placeholders. To add a supported USD metric, add one `Metric` entry in `evaluation/generate.py` with its ID, verified XBRL concept, period type, and display label. Choose a shared template that fits the label’s grammar. For example, consolidated net revenues and consolidated total assets both use `What were {company}’s {metric} {period}?`.
 
@@ -139,7 +140,7 @@ For each evaluation question, the pipeline receives only the question and the fi
 
 The scorer can use `evaluation.run.run_questions(open_key, answer_question)` to pass only the question and filing ID to a pipeline callable. It yields the question ID alongside each prediction for scoring afterward. Retrieval continues to index only the HTML chunks in `data/chunks/`.
 
-Report the November results both for the full set and for the subset with `used_in_development == false`. The team used the Morgan Stanley and JPMorgan Chase filings to develop chunking. Both belong in the full November results. The four remaining filings contribute 24 of the 40 questions to the unseen subset.
+Report the November results both for the full set and for the subset with `used_in_development == false`. The team used the Morgan Stanley and JPMorgan Chase filings to develop chunking. Both belong in the full November results. The four remaining filings contribute 48 of the 76 test questions to the unseen subset.
 
 ### Run the scorer
 
@@ -154,8 +155,8 @@ The scorer prints two tables, one for all questions and one for `used_in_develop
 
 | Metric            | Definition                                                                                                                                                                                                                               |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Accuracy          | Correct answers out of all questions. A question is correct when it is `answered` with `value_usd` equal to `expected_value`, or `check_by_hand` when the key marks it `"answerable": false`.                                            |
+| Accuracy          | Correct answers out of all questions. An answered question must match `expected_value` in the key’s unit. For EPS, the scorer compares `value` as an exact decimal. An unanswerable question is correct when the answer is `check_by_hand`. |
 | Precision         | Correct answers out of the answered questions                                                                                                                                                                                            |
 | Coverage          | Answered questions out of all questions                                                                                                                                                                                                  |
-| Citation validity | Answers whose chunk was retrieved, whose evidence is quoted from that chunk, and whose evidence parses back to `value_usd`                                                                                                               |
-| Hit@5             | Answerable questions where one of the first five retrieved chunks contains the expected value as the filing prints it, in millions or thousands with commas. This approximates retrieval quality, because the key has no gold chunk IDs. |
+| Citation validity | Answers whose chunk was retrieved, whose evidence is quoted from that chunk, and whose evidence parses back to the reported amount in the expected unit. |
+| Hit@5             | Answerable questions where one of the first five retrieved chunks contains the expected magnitude as printed. Dollar totals use millions or thousands with commas. EPS uses an unscaled decimal and accepts equivalent trailing zeros. This approximates retrieval quality because the key has no gold chunk IDs. |

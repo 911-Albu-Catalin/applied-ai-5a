@@ -14,7 +14,8 @@ from tempfile import NamedTemporaryFile
 from lxml import etree
 
 
-XBRL = "{http://www.xbrl.org/2003/instance}"
+XBRL_NAMESPACE = "http://www.xbrl.org/2003/instance"
+XBRL = f"{{{XBRL_NAMESPACE}}}"
 NIL = "{http://www.w3.org/2001/XMLSchema-instance}nil"
 ISO4217 = "http://www.xbrl.org/2003/iso4217"
 CIK_SCHEME = "http://www.sec.gov/CIK"
@@ -33,6 +34,7 @@ class Metric:
     period: str
     label: str
     template: str = SINGULAR_QUESTION
+    unit: str = "USD"
 
 
 METRICS = (
@@ -44,6 +46,11 @@ METRICS = (
     Metric("parent-net-income", "NetIncomeLoss", "duration",
            "net income attributable to the parent company"),
     Metric("total-assets", "Assets", "instant", "consolidated total assets", PLURAL_QUESTION),
+    Metric("total-liabilities", "Liabilities", "instant", "consolidated total liabilities", PLURAL_QUESTION),
+    Metric("total-equity", "StockholdersEquity", "instant",
+           "stockholders’ equity attributable to the parent company"),
+    Metric("eps-diluted", "EarningsPerShareDiluted", "duration",
+           "diluted earnings per share", PLURAL_QUESTION, unit="USD/shares"),
 )
 
 
@@ -55,13 +62,26 @@ def is_consolidated(context, cik):
             and context.find(f"{XBRL}scenario") is None)
 
 
-def is_usd(unit):
-    measures = unit.findall(f"{XBRL}measure")
-    if len(measures) != 1 or unit.find(f"{XBRL}divide") is not None:
+def has_measure(element, namespace, local_name):
+    measures = element.findall(f"{XBRL}measure")
+    if len(measures) != 1:
         return False
     measure, = measures
     prefix, _, name = (measure.text or "").strip().rpartition(":")
-    return name == "USD" and measure.nsmap.get(prefix or None) == ISO4217
+    return name == local_name and measure.nsmap.get(prefix or None) == namespace
+
+
+def is_usd(unit, expected_unit="USD"):
+    divides = unit.findall(f"{XBRL}divide")
+    if expected_unit == "USD":
+        return not divides and has_measure(unit, ISO4217, "USD")
+    if expected_unit != "USD/shares" or len(divides) != 1 or unit.find(f"{XBRL}measure") is not None:
+        return False
+    numerator = divides[0].findall(f"{XBRL}unitNumerator")
+    denominator = divides[0].findall(f"{XBRL}unitDenominator")
+    return (len(numerator) == len(denominator) == 1
+            and has_measure(numerator[0], ISO4217, "USD")
+            and has_measure(denominator[0], XBRL_NAMESPACE, "shares"))
 
 
 def index_by_id(elements):
@@ -101,7 +121,7 @@ def select_answer(metric, facts, contexts, units, filing, dates, period_label):
         if unit is None:
             problems.add(f"context {ref}: unresolved unitRef {fact.get('unitRef')!r}")
             continue
-        if not is_usd(unit):
+        if not is_usd(unit, metric.unit):
             continue
         try:
             value = Decimal(fact.text or "")
@@ -115,11 +135,11 @@ def select_answer(metric, facts, contexts, units, filing, dates, period_label):
     if len(values) > 1:
         details = ", ".join(f"{value} ({', '.join(sorted(refs))})"
                             for value, refs in sorted(values.items()))
-        problems.add(f"conflicting USD amounts: {details}")
+        problems.add(f"conflicting {metric.unit} amounts: {details}")
     if problems:
         raise ValueError("; ".join(sorted(problems)))
     if not values:
-        raise ValueError("no non-nil consolidated USD fact for the requested period")
+        raise ValueError(f"no non-nil consolidated {metric.unit} fact for the requested period")
 
     value, refs = next(iter(values.items()))
     amount = format(value, "f")
@@ -131,7 +151,7 @@ def select_answer(metric, facts, contexts, units, filing, dates, period_label):
         "filing_id": filing["filing_id"],
         "question": metric.template.format(company=filing["company"], metric=metric.label, period=period_label),
         "expected_value": amount if value else "0",
-        "unit": "USD",
+        "unit": metric.unit,
         **dates,
         "xbrl_concept": f"us-gaap:{metric.concept}",
         "context_id": context_ids[0],

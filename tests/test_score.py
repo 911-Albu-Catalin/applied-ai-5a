@@ -47,6 +47,23 @@ def prediction(answer, retrieved=(NET_REVENUES_ROW, *OTHER_ROWS), retriever="bm2
 
 
 class CorrectnessTests(unittest.TestCase):
+    def test_eps_is_scored_in_its_unit_and_citation_reproduces_it(self):
+        row = "ms-20260930-table-017-row-07-b01"
+        eps_key = key("2.8", unit="USD/shares")
+        ans = dict(answered(None, row, "Three months ended September 30, 2025: $2.80 per share"),
+                   unit="USD/shares", value="2.80")
+
+        def scored(**changes):
+            return judge(eps_key, prediction({**ans, **changes}, [row]), STORE)
+
+        j = scored()
+        self.assertEqual((j.correct, j.citation_valid, j.hit), (True, True, True))
+        for changes in ({"unit": "USD"}, {"value_usd": 280}, {"value": "bad"}, {"value": "2.80001"}):
+            self.assertFalse(scored(**changes).correct)
+            self.assertFalse(scored(**changes).citation_valid)
+        self.assertFalse(judge(key("2.80"), prediction(ans, [row]), STORE).correct)
+        self.assertFalse(contains_number("$12.80 or $2.801", "2.8", allow_trailing_zeros=True))
+
     def test_right_value_is_correct(self):
         j = judge(key(), prediction(answered()), STORE)
         self.assertEqual((j.answerable, j.answered, j.correct), (True, True, True))

@@ -4,7 +4,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from evaluation.generate import filing_answers, generate, reporting_periods
+from lxml import etree
+
+from evaluation.generate import filing_answers, generate, is_usd, reporting_periods
 from evaluation.run import run_questions
 
 
@@ -20,6 +22,7 @@ NS = """xmlns="http://www.xbrl.org/2003/instance"
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" """
 Q = "<startDate>2026-07-01</startDate><endDate>2026-09-30</endDate>"
 AS_OF = "<instant>2026-09-30</instant>"
+EQUITY_WITH_NCI = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
 
 
 def context(ref, period, *, entity="0000895421", segment="", scenario=""):
@@ -65,12 +68,22 @@ class GeneratorTests(unittest.TestCase):
                        + fact(value="888", unit="per-share")
                        + fact(value="20", concept="NetIncomeLoss")
                        + fact("i", "500000000", "Assets")
+                       + fact("i", "400000000", "Liabilities")
+                       + fact("i", "90000000", "StockholdersEquity")
+                       + fact("i", "100000000", EQUITY_WITH_NCI)
+                       + fact("q", "2.80", "EarningsPerShareDiluted", "per-share")
+                       + fact("q", "99", "EarningsPerShareDiluted", "dollars")
+                       + fact("i", "88", "EarningsPerShareDiluted", "per-share")
                        + fact("i", "0", cash) + fact("prior", "22", cash)
                        + fact(value="-11.25", concept="RevenuesNetOfInterestExpense"), others)
         output, count, skips = generate(self.manifest, "test")
-        self.assertEqual((count, skips), (5, []))
+        self.assertEqual((count, skips), (8, []))
         original = output.read_bytes()
-        income, balance, revenue, parent_income, assets = map(json.loads, original.splitlines())
+        income, balance, revenue, parent_income, assets, liabilities, equity, eps = map(json.loads, original.splitlines())
+        self.assertEqual((eps["expected_value"], eps["unit"], eps["context_id"]), ("2.8", "USD/shares", "q"))
+        self.assertEqual(liabilities["expected_value"], "400000000")
+        self.assertEqual((equity["xbrl_concept"], equity["expected_value"]),
+                         ("us-gaap:StockholdersEquity", "90000000"))
         self.assertEqual(parent_income["expected_value"], "20")
         self.assertEqual(assets["expected_value"], "500000000")
         self.assertEqual(revenue["question"], "What were Morgan Stanley’s consolidated net revenues "
@@ -89,6 +102,25 @@ class GeneratorTests(unittest.TestCase):
         predictions = list(run_questions(original.splitlines(), lambda **kwargs: kwargs))
         self.assertEqual(predictions[0], (income["question_id"], {
             "question": income["question"], "filing_id": income["filing_id"]}))
+
+    def test_per_share_unit_requires_one_us_dollar_measure_over_one_xbrl_shares_measure(self):
+        for numerator, denominator, valid in [
+                ("money:USD", "x:shares", True), ("money:EUR", "x:shares", False),
+                ("x:shares", "money:USD", False), ("money:USD", "money:shares", False),
+                ("money:USD", "x:pure", False), ("money:USD", "x:shares</measure><measure>x:shares", False)]:
+            with self.subTest(numerator=numerator, denominator=denominator):
+                unit = etree.fromstring(f'<unit {NS} xmlns:x="http://www.xbrl.org/2003/instance"><divide>'
+                                        f'<unitNumerator><measure>{numerator}</measure></unitNumerator>'
+                                        f'<unitDenominator><measure>{denominator}</measure></unitDenominator>'
+                                        '</divide></unit>')
+                self.assertEqual(is_usd(unit, "USD/shares"), valid)
+                self.assertFalse(is_usd(unit))
+
+    def test_skips_parent_equity_when_only_equity_including_noncontrolling_interests_exists(self):
+        self.write_xml(fact("i", "100000000", EQUITY_WITH_NCI))
+        rows, skips = filing_answers(self.filing, self.directory)
+        self.assertEqual(rows, [])
+        self.assertTrue(any("total-equity" in reason and "no non-nil" in reason for reason in skips))
 
     def test_repeated_facts_and_equivalent_contexts(self):
         self.write_xml(fact("other-q", "125000000.00") + fact() * 2, context("other-q", Q))
@@ -142,24 +174,25 @@ class GeneratorTests(unittest.TestCase):
 
 
 class FilingAcceptanceTests(unittest.TestCase):
-    def check_filing(self, filing_id, amounts_in_millions):
+    def check_filing(self, filing_id, statement_amounts):
         directory = ROOT / "evaluation"
         filings = json.loads((directory / "filings.json").read_text())
         filing = next(f for f in filings if f["filing_id"] == filing_id)
         rows, skips = filing_answers(filing, directory)
         self.assertEqual(skips, [])
-        self.assertEqual(len(rows), 10)
-        self.assertEqual(len({r["question_id"] for r in rows}), 10)
-        self.assertEqual(len({r["question"] for r in rows}), 10)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual(len({r["question_id"] for r in rows}), len(rows))
+        self.assertEqual(len({r["question"] for r in rows}), len(rows))
         year = int(filing["quarter_end"][:4])
         expected = {}
-        for concept, (current, comparison) in amounts_in_millions.items():
-            if concept in {"Assets", "CashAndCashEquivalentsAtCarryingValue"}:
+        for concept, (current, comparison) in statement_amounts.items():
+            if concept in {"Assets", "CashAndCashEquivalentsAtCarryingValue", "Liabilities", "StockholdersEquity"}:
                 periods = [(None, f"{year}-09-30"), (None, f"{year - 1}-12-31")]
             else:
                 periods = [(f"{year}-07-01", f"{year}-09-30"), (f"{year}-01-01", f"{year}-09-30")]
             for (start, end), amount in zip(periods, (current, comparison)):
-                expected[f"us-gaap:{concept}", start, end] = str(amount * 1_000_000)
+                expected[f"us-gaap:{concept}", start, end] = (
+                    amount if concept == "EarningsPerShareDiluted" else str(amount * 1_000_000))
         self.assertEqual({(r["xbrl_concept"], r.get("start_date"), r.get("end_date") or r["as_of_date"]):
                           r["expected_value"] for r in rows}, expected)
         return rows
@@ -171,6 +204,9 @@ class FilingAcceptanceTests(unittest.TestCase):
             "RevenuesNetOfInterestExpense": (18224, 52755),
             "NetIncomeLoss": (4610, 12464),
             "Assets": (1364806, 1215071),
+            "Liabilities": (1253755, 1109643),
+            "StockholdersEquity": (109962, 104511),
+            "EarningsPerShareDiluted": ("2.8", "7.53"),
         })
 
     def test_november_filing_against_visible_statement_amounts(self):
@@ -180,6 +216,9 @@ class FilingAcceptanceTests(unittest.TestCase):
             "RevenuesNetOfInterestExpense": (20338, 62266),
             "NetIncomeLoss": (4909, 16057),
             "Assets": (1692027, 1420270),
+            "Liabilities": (1573707, 1307618),
+            "StockholdersEquity": (117109, 111632),
+            "EarningsPerShareDiluted": ("3.03", "9.93"),
         })
         self.assertEqual(next(r["context_id"] for r in rows if r["question_id"] ==
                               "ms-20260930-net-income-2026-07-01-2026-09-30"), "c-14")
