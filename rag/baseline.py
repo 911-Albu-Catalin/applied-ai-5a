@@ -26,6 +26,9 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from decimal import Decimal
+
+from rag.evidence import DILUTED_EPS, diluted_eps_row, parse_evidence, parsed_amount
 
 ANSWERED = "answered"
 CHECK_BY_HAND = "check_by_hand"
@@ -52,6 +55,15 @@ _NET_INCOME = r"net (?:income|earnings)(?: \(loss\))?"
 # Shares of net income that are not the parent's total: minority holders, or after preferred dividends
 _NOT_PARENT = r"noncontrolling|non-controlling|nci|common|preferred|participating"
 METRIC_RULES = (
+    MetricRule("eps-diluted", DILUTED_EPS.pattern, (rf"(?:{DILUTED_EPS.pattern}|diluted)",)),
+    MetricRule(
+        "total-equity",
+        r"\b(?:stock|share)holders'? equity attributable to the parent company\b",
+        (
+            r"(?:total )?(?P<issuer>(?!total\b).+?) (?:stock|share)holders'? equity",
+            r"(?:total )?(?:(?:stock|share)holders'? )?equity attributable to the parent company",
+        ),
+    ),
     MetricRule(
         "parent-net-income",
         rf"{_NET_INCOME}\b.*\b(?:attributable|applicable) to (?!noncontrolling)|parent company",
@@ -94,6 +106,11 @@ METRIC_RULES = (
         "total-assets",
         r"\btotal assets\b",
         (r"total assets",),
+    ),
+    MetricRule(
+        "total-liabilities",
+        r"\btotal liabilities\b",
+        (r"total liabilities",),
     ),
 )
 RULES_BY_KEY = {rule.key: rule for rule in METRIC_RULES}
@@ -284,14 +301,6 @@ def simple_parse_evidence(evidence: str, chunk: dict) -> dict | None:
     return {"value_usd": int(-number if negative else number), "value_shown": shown, "period": period}
 
 
-try:  # Cari's shared evidence parser, once it is merged
-    from rag.evidence import parse_evidence
-except ModuleNotFoundError as error:
-    if error.name != "rag.evidence":
-        raise
-    parse_evidence = simple_parse_evidence
-
-
 # ---------------------------------------------------------------------------
 # 4. Finding candidate rows
 # ---------------------------------------------------------------------------
@@ -357,14 +366,19 @@ class Candidate:
         return self.chunk["chunk_id"]
 
 
-def synonym_rank(rule: MetricRule, leaf: str) -> int | None:
+def synonym_rank(rule: MetricRule, leaf: str, question: str = "") -> int | None:
     for rank, pattern in enumerate(rule.synonyms):
-        if re.fullmatch(pattern, leaf):
+        match = re.fullmatch(pattern, leaf)
+        if match is None:
+            continue
+        # A named equity row must belong to the company in the question.
+        issuer = match.groupdict().get("issuer")
+        if issuer is None or re.search(rf"\b{re.escape(issuer)}\b", question):
             return rank
     return None
 
 
-def period_line(chunk: dict, period: Period) -> tuple[str, dict] | None:
+def period_line(chunk: dict, period: Period, *, diluted_eps=False) -> tuple[str, dict] | None:
     """The single line in the row for the question's period, with its parsed value."""
     matches = []
     for line in chunk["text"].split("\n")[1:]:
@@ -375,34 +389,38 @@ def period_line(chunk: dict, period: Period) -> tuple[str, dict] | None:
         kind = column_kind(column)
         if kind == "rejected" or not period_matches(period, label_period(label)):
             continue
-        value = parse_evidence(line, chunk)
+        value = parse_evidence(line, chunk, diluted_eps=diluted_eps)
         if value is not None:
             matches.append((line, value, kind))
     if len(matches) > 1:
         matches = [m for m in matches if m[2] == "preferred"]
-    if len({m[1]["value_usd"] for m in matches}) != 1:
+    if len({parsed_amount(m[1]) for m in matches}) != 1:
         return None
     line, value, _ = matches[0]
     return line, value
 
 
-def find_candidates(rule: MetricRule, period: Period, chunks: list[dict]) -> list[Candidate]:
+def find_candidates(rule: MetricRule, period: Period, chunks: list[dict], question: str = "") -> list[Candidate]:
     """Every table row whose label matches the metric; `line`/`value` are set where the
     row has a value for the question's period."""
     candidates = []
+    question = normalize(question)
+    diluted_eps = rule.key == "eps-diluted"
     for chunk in chunks:
         if chunk.get("type") != "table_row":
             continue
         leaf, context = row_label(chunk)
-        rank = synonym_rank(rule, leaf)
+        rank = synonym_rank(rule, leaf, question)
         if rank is None:
+            continue
+        if diluted_eps and not diluted_eps_row(chunk["text"].split("\n", 1)[0]):
             continue
         # A parent heading may name the period ("Nine Months Ended September > Total net revenues")
         heading = label_period(context)
         if heading and heading.months and period.kind == "duration" and heading.months != period.months:
             continue
         candidate = Candidate(chunk, rank, is_consolidated(context))
-        found = period_line(chunk, period)
+        found = period_line(chunk, period, diluted_eps=diluted_eps)
         if found:
             candidate.line, candidate.value = found
         candidates.append(candidate)
@@ -458,28 +476,26 @@ def answer(filing_id: str, question: str, chunks: list[dict]) -> dict:
     if period is None:
         return _result(filing_id, question, [], check_by_hand("question has no explicit period"))
 
-    candidates = find_candidates(rule, period, chunks)
+    candidates = find_candidates(rule, period, chunks, question)
     kept = narrow(candidates)
     if not kept:
         reason = (f"no table row labelled like {rule.key!r}" if not candidates
                   else f"no {rule.key!r} row has a value for the question's period")
         return _result(filing_id, question, _ranked(candidates, []), check_by_hand(reason))
 
-    values: dict[int, list[Candidate]] = {}
+    values: dict[int | Decimal, list[Candidate]] = {}
     for c in kept:
-        values.setdefault(c.value["value_usd"], []).append(c)
+        values.setdefault(parsed_amount(c.value), []).append(c)
     if len(values) > 1:
         shown = "; ".join(f"{rows[0].value['value_shown']} ({rows[0].chunk_id})" for rows in values.values())
         return _result(filing_id, question, _ranked(candidates, kept),
                        check_by_hand(f"candidate rows disagree: {shown}"))
 
-    (value_usd, rows), = values.items()
+    rows, = values.values()
     best = rows[0]
     return _result(filing_id, question, _ranked(candidates, rows), {
         "status": ANSWERED,
-        "value_usd": value_usd,
-        "value_shown": best.value["value_shown"],
-        "period": best.value["period"],
+        **best.value,
         "chunk_id": best.chunk_id,
         "evidence": best.line,
         "reason": None,

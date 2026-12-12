@@ -202,6 +202,26 @@ def parsed(value_usd, value_shown, period):
     return {"value_usd": value_usd, "value_shown": value_shown, "period": period}
 
 
+class DilutedEPSTests(unittest.TestCase):
+    def test_uses_the_diluted_row_even_with_a_thousands_header(self):
+        line = ORA_DILUTED_EPS["text"].splitlines()[1]
+        result = parse_evidence(line, ORA_DILUTED_EPS, diluted_eps=True)
+        self.assertEqual((result["value"], result["value_usd"], result["unit"]), ("0.51", None, "USD/shares"))
+        for chunk in (ORA_NET_INCOME, C_YEAR_HEADER, MS_SHARES):
+            self.assertIsNone(parse_evidence(chunk["text"].splitlines()[1], chunk, diluted_eps=True))
+
+    def test_zero_and_parenthesized_loss_are_exact(self):
+        for shown, expected in [("$0.00", "0.00"), ("$(0.07)", "-0.07")]:
+            line = f"Three months ended September 30, 2026: {shown} per share"
+            chunk = table("eps", "Income Statement | Earnings per common share > Diluted\n" + line)
+            self.assertEqual(parse_evidence(line, chunk, diluted_eps=True)["value"], expected)
+
+    def test_diluted_eps_in_a_sentence(self):
+        text = "Diluted earnings per share were $3.03 for the three months ended September 30, 2026."
+        result = parse_evidence(text, {"type": "paragraph", "text": text}, diluted_eps=True)
+        self.assertEqual((result["value"], result["period"]), ("3.03", "three months ended September 30, 2026"))
+
+
 class TableLineTests(unittest.TestCase):
     def test_ms_quarterly_net_revenues(self):
         self.assertEqual(

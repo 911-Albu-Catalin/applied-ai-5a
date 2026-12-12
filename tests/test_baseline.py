@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from datetime import date
+from decimal import Decimal
 import importlib.util
 import io
 import json
@@ -224,6 +225,20 @@ class AnswerTests(unittest.TestCase):
         self.assertIn("metric", self.answer("How many branches did Acme have as of September 30, 2026?",
                                             [CONSOLIDATED_REVENUES])["answer"]["reason"])
 
+    def test_liabilities_and_parent_equity_select_their_own_totals(self):
+        labels = ["Total liabilities", "Total Acme shareholders’ equity", "Total equity",
+                  "Total liabilities and shareholders’ equity", "Total Subsidiary shareholders’ equity"]
+        chunks = [row(label, f"Consolidated Balance Sheet | {label}", f"As of September 30, 2026: ${i} million")
+                  for i, label in enumerate(labels, 1)]
+        for metric, label in [("consolidated total liabilities", labels[0]),
+                              ("stockholders’ equity attributable to the parent company", labels[1])]:
+            with self.subTest(metric=metric):
+                question = f"How much {metric} did Acme report as of September 30, 2026?"
+                result = self.answer(question, chunks)
+                self.assertEqual(result["answer"]["chunk_id"], label)
+                self.assertEqual(result["retrieved_chunk_ids"], [label])
+                self.assertEqual(self.answer(question, chunks[2:])["answer"]["status"], CHECK_BY_HAND)
+
     def test_parent_net_income_prefers_the_attributable_row(self):
         question = ("What was Acme’s net income attributable to the parent company "
                     "for the three months ended September 30, 2026?")
@@ -281,11 +296,16 @@ class DevFilingTests(unittest.TestCase):
             chunks = load_chunks(ROOT / "data" / "chunks" / f"{record['filing_id']}.jsonl")
             result = baseline.answer(record["filing_id"], record["question"], chunks)["answer"]
             with self.subTest(question_id=record["question_id"]):
-                if record.get("answerable", True):
-                    self.assertEqual(result["status"], ANSWERED, result["reason"])
-                    self.assertEqual(result["value_usd"], int(record["expected_value"]))
-                else:
+                if not record.get("answerable", True):
                     self.assertEqual(result["status"], CHECK_BY_HAND)
+                    continue
+                self.assertEqual(result["status"], ANSWERED, result["reason"])
+                if record["unit"] == "USD/shares":
+                    self.assertIsNone(result["value_usd"])
+                    self.assertEqual(result["unit"], record["unit"])
+                    self.assertEqual(Decimal(result["value"]), Decimal(record["expected_value"]))
+                else:
+                    self.assertEqual(result["value_usd"], int(record["expected_value"]))
 
 
 if __name__ == "__main__":

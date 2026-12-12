@@ -78,11 +78,13 @@ class FilingExplorerTests(unittest.TestCase):
         path.write_text(json.dumps(cover) + "\n" + json.dumps(chunk), encoding="utf-8")
         other = self.folder / "z-other.jsonl"
         other.write_text(json.dumps(chunk), encoding="utf-8")
-        answer = {"status": "answered", "value": 42, "unit": "USD millions",
+        answer = {"status": "answered", "candidates": [evidence], "reason": None, "value": 42, "unit": "USD millions",
                   "period": "2026", "chunk_id": "sample-p1", "evidence": evidence}
+        missing = {"status": "check_by_hand", "reason": "Missing quarter", "candidates": [],
+                   "value": None, "unit": None, "period": None, "chunk_id": None, "evidence": None}
         with patch.object(pipeline, "CHUNKS_DIR", self.folder), patch("rag.extraction.ChatModel") as model:
             model.return_value.side_effect = [
-                json.dumps(answer), json.dumps({"status": "check_by_hand", "reason": "Missing quarter"}),
+                json.dumps(answer), json.dumps(missing),
                 ConnectionRefusedError("Model offline"),
             ]
             app = AppTest.from_file(str(APP), default_timeout=20).run()
@@ -95,7 +97,7 @@ class FilingExplorerTests(unittest.TestCase):
             self.assertEqual(app.warning[0].value, "Missing quarter")
             app.chat_input[0].set_value("Try again").run()
             self.assertIn("Model offline", app.error[0].value)
-            model.return_value.side_effect = lambda _: json.dumps({"status": "check_by_hand", "reason": "Missing figure"})
+            model.return_value.side_effect = lambda _: json.dumps({**missing, "reason": "Missing figure"})
             app.button[0].click().run()
             sheet, markdown = app.session_state["fact_sheets"][(path, "bm25")]
             self.assertEqual(sheet["company"], "Example Co")
