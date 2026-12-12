@@ -1,0 +1,226 @@
+"""Run from the repository root with python -m streamlit run app/streamlit_app.py."""
+
+import hashlib
+import os
+import re
+from http.client import HTTPException
+from inspect import signature
+from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+
+import streamlit as st
+
+from rag import pipeline
+from rag.chunking import write_filing
+from rag.extraction import ChatModel
+from rag.factsheet import fact_sheet, fact_sheet_markdown
+from rag.retrieval import DEFAULT_TOP_K, get_retriever
+from scripts.download_filings import SecClient, download_filing_html, filing_url
+
+METHODS = ("bm25", "dense", "hybrid", "none")
+
+
+@st.cache_resource
+def load_model():
+    return ChatModel()
+
+
+@st.cache_resource(max_entries=32)
+def load_bm25(chunks_path):
+    return get_retriever(chunks_path)
+
+
+def ask(path, question, method):
+    options = {"chunks_dir": path.parent}
+    if "retriever" in signature(pipeline.answer_question).parameters:
+        options["retriever"] = method
+    if method == "bm25":
+        hits = load_bm25(path).search(question, DEFAULT_TOP_K)
+        options["chunk_ids"] = [hit["chunk_id"] for hit in hits]
+    if method != "none":
+        options["llm"] = load_model()
+    return pipeline.answer_question(path.stem, question, **options)["answer"]
+
+
+def save_upload(upload, directory):
+    name = PureWindowsPath(upload.name)
+    if name.suffix.lower() != ".htm":
+        raise ValueError("Choose a filing with an .htm extension.")
+    return save_filing(name.name, upload.getbuffer(), directory)
+
+
+def save_filing(filename, content, directory):
+    name = PureWindowsPath(filename)
+    filing_id = re.sub(r"[^A-Za-z0-9_-]+", "-", name.stem).strip("-_")[:80] or "filing"
+    if PureWindowsPath(filing_id).is_reserved():
+        filing_id = "filing-" + filing_id
+    version = hashlib.sha256(content).hexdigest()
+    folder = Path(directory) / version
+    output = folder / f"{filing_id}.jsonl"
+    if not output.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        source = output.with_suffix(".htm")
+        source.write_bytes(content)
+        write_filing(source, filing_id, output)
+    return output
+
+
+def session_directory():
+    if "upload_directory" not in st.session_state:
+        st.session_state.upload_directory = TemporaryDirectory(prefix="earnings-rag-")
+    return st.session_state.upload_directory.name
+
+
+def select_import(path):
+    if path not in st.session_state.uploads:
+        st.session_state.uploads.append(path)
+    st.session_state.selected_filing = path
+
+
+def select_upload():
+    state = st.session_state
+    state.pop("upload_error", None)
+    if state.upload is None:
+        return
+    try:
+        path = save_upload(state.upload, session_directory())
+    except (OSError, ValueError) as exc:
+        state.upload_error = f"Could not import this filing. {exc}"
+        return
+    select_import(path)
+
+
+def sec_user_agent():
+    try:
+        agent = st.secrets.get("SEC_USER_AGENT")
+    except FileNotFoundError:
+        agent = None
+    agent = agent or os.environ.get("SEC_USER_AGENT")
+    if not isinstance(agent, str) or not agent.strip():
+        raise ValueError("Set SEC_USER_AGENT in Streamlit secrets or your environment to your name and contact email.")
+    if not agent.isascii() or not agent.isprintable():
+        raise ValueError("Use a single line of ASCII text for SEC_USER_AGENT.")
+    return agent.strip()
+
+
+def sec_import_form():
+    with st.form("sec_import"):
+        address = st.text_input("SEC filing URL", help="Paste an EDGAR document, inline viewer, or 10-Q/10-K filing index URL.")
+        submitted = st.form_submit_button("Import from SEC")
+    if not submitted:
+        return
+    try:
+        url = filing_url(address)
+        imports = st.session_state.setdefault("sec_imports", {})
+        if url not in imports:
+            client = SecClient(sec_user_agent(), follow_redirects=False)
+            with st.spinner("Importing SEC filing…"):
+                filename, content = download_filing_html(client, url)
+                imports[url] = save_filing(filename, content, session_directory())
+        select_import(imports[url])
+    except HTTPError as exc:
+        message = f"SEC returned HTTP {exc.code}."
+        if exc.code in (403, 429):
+            message += " Check SEC_USER_AGENT and try again later."
+        st.error(message)
+    except (OSError, HTTPException, ValueError) as exc:
+        st.error(f"Could not import the SEC filing. {exc}")
+
+
+def filing_label(path):
+    if path.parent == pipeline.CHUNKS_DIR:
+        return path.stem
+    return f"{path.stem} (import {path.parent.name[:8]})"
+
+
+def show_turn(turn):
+    with st.chat_message("user"):
+        st.text(turn["question"])
+    with st.chat_message("assistant"):
+        st.caption(turn["retriever"])
+        if "error" in turn:
+            st.error(turn["error"])
+            return
+        answer = turn["answer"]
+        if answer["status"] == "check_by_hand":
+            st.warning(answer["reason"])
+            return
+        value = answer.get("value_shown")
+        if value is None:
+            value = f"{answer['value']} {answer['unit']}"
+        st.metric("Reported value", value)
+        st.text(answer["period"])
+        st.caption("Quoted evidence")
+        st.text(answer["evidence"])
+        with st.expander("Source chunk"):
+            st.code(answer["chunk_id"], language=None)
+
+
+def main():
+    st.set_page_config(page_title="Filing explorer")
+    st.title("Filing explorer")
+    state = st.session_state
+    state.setdefault("uploads", [])
+    state.setdefault("histories", {})
+    state.setdefault("fact_sheets", {})
+
+    with st.sidebar:
+        st.file_uploader("Upload a filing", type=["htm"], key="upload", on_change=select_upload)
+        if "upload_error" in state:
+            st.error(state.upload_error)
+        sec_import_form()
+        paths = sorted(pipeline.CHUNKS_DIR.glob("*.jsonl")) + state.uploads
+        path = st.selectbox("Filing", paths, format_func=filing_label, key="selected_filing")
+        supports_methods = "retriever" in signature(pipeline.answer_question).parameters
+        method = st.selectbox(
+            "Retriever", METHODS,
+            format_func=lambda m: m if m == "bm25" or supports_methods else f"{m} (pending)",
+        )
+        available = method == "bm25" or supports_methods
+        if not available:
+            st.info("This retriever is pending pipeline integration. Choose bm25 to continue.")
+
+    if path is None:
+        st.info("Upload an .htm filing or import one from SEC EDGAR to get started.")
+        return
+    st.subheader(path.stem)
+    sheet_key = (path, method)
+    if st.button("Generate fact sheet", help="Generate a quarterly fact sheet. Select the none retriever to run without an LLM."):
+        try:
+            with st.spinner("Generating fact sheet…"):
+                sheet = fact_sheet(path.stem, retriever=method, chunks_dir=path.parent,
+                                   llm=None if method == "none" else load_model())
+                state.fact_sheets[sheet_key] = sheet, fact_sheet_markdown(sheet)
+        except (OSError, HTTPException, RuntimeError, ValueError, ImportError) as exc:
+            st.error(f"Could not generate the fact sheet. {exc}")
+    if sheet_key in state.fact_sheets:
+        sheet, markdown = state.fact_sheets[sheet_key]
+        st.caption(f"{sheet['company']} · Quarter ended {sheet['period_end']}")
+        for note in sheet["assumptions"]:
+            st.caption(note)
+        st.dataframe(sheet["rows"], hide_index=True,
+                     column_order=("metric", "period", "value_shown", "status", "reason", "evidence", "chunk_id"),
+                     column_config={"metric": "Metric", "period": "Period", "value_shown": "Reported value",
+                                    "status": "Status", "reason": "Reason", "evidence": "Quoted evidence",
+                                    "chunk_id": "Source chunk"})
+        st.download_button("Download Markdown", markdown, f"{path.stem}-{method}.md",
+                           mime="text/markdown")
+
+    history = state.histories.setdefault(path, [])
+    for turn in history:
+        show_turn(turn)
+    question = st.chat_input("Ask about this filing", disabled=not available)
+    if question and question.strip() and available:
+        turn = {"question": question.strip(), "retriever": method}
+        try:
+            with st.spinner("Checking the filing…"):
+                turn["answer"] = ask(path, turn["question"], method)
+        except (OSError, HTTPException, RuntimeError, ValueError) as exc:
+            turn["error"] = f"Could not answer the question. {exc}"
+        history.append(turn)
+        show_turn(turn)
+
+
+if __name__ == "__main__":
+    main()

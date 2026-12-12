@@ -4,3 +4,4 @@ sentence-transformers
 beautifulsoup4>=4.12,<5
 lxml>=5,<7
 pydantic>=2
+streamlit>=1.43,<2
