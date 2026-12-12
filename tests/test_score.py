@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 from evaluation.score import (
     ChunkStore,
@@ -202,6 +203,40 @@ class RunTests(unittest.TestCase):
             self.assertEqual(path.with_suffix(".md").read_text(encoding="utf-8"), text)
             self.assertIn("| Accuracy | 2 / 2 | 100.0% |", text)
             self.assertEqual(len(asked), 2)  # rescoring did not ask the pipeline again
+
+    def test_voting_report_compares_runs_and_counts_dropped_answers(self):
+        wrong = answered(value_usd=20_338)
+        cbh = check_by_hand("no matching line")
+
+        def voted(first, second, answer, unseen=True):
+            return {"key": key(unseen=unseen), "prediction": {**prediction(answer), "votes": [first, second]}}
+
+        records = [
+            voted(answered(), answered(), answered()),  # agree, right
+            voted(wrong, answered(), check_by_hand("runs disagree")),  # wrong answer caught
+            voted(answered(), cbh, check_by_hand("runs disagree"), unseen=False),  # right answer lost
+            voted(cbh, cbh, cbh),
+        ]
+        text = report(records, "test-bm25-vote", STORE)
+        voting = text.split("# Agreement voting")[1]
+        self.assertIn("| Precision | 2 / 3 (66.7%) | 2 / 2 (100.0%) | 1 / 1 (100.0%) |", voting)
+        self.assertIn("| Coverage | 3 / 4 (75.0%) | 2 / 4 (50.0%) | 1 / 4 (25.0%) |", voting)
+        self.assertIn("Voting turned 2 of run 1's 3 answers into check_by_hand: 1 wrong answers caught, "
+                      "1 right answers lost.", voting)
+        self.assertIn("n = 3", voting.split("## Not used in development")[1])
+        self.assertNotIn("Agreement voting", report([records[0] | {"prediction": prediction(answered())}], "x", STORE))
+
+    def test_vote_run_is_named_and_passes_vote_to_the_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "dev.jsonl").write_text(json.dumps(key()) + "\n", encoding="utf-8")
+            path = run("dev", "bm25", pipeline=lambda question, filing_id: prediction(answered()),
+                       answer_keys_dir=tmp, results_dir=tmp, vote=True)
+        self.assertRegex(path.name, r"^dev-bm25-vote-\d{8}-\d{6}\.jsonl$")
+        with mock.patch("evaluation.score.ChatModel") as chat_model:
+            keywords = pipeline_for("bm25", vote=True, vote_model="other").keywords
+        self.assertEqual(chat_model.call_args_list, [mock.call(), mock.call("other")])
+        self.assertEqual((keywords["vote"], keywords["retriever"]), (True, "bm25"))
 
     def test_pipeline_uses_the_chosen_retriever(self):
         for retriever in ("bm25", "dense", "hybrid"):

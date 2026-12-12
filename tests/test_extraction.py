@@ -4,8 +4,8 @@ import json
 import unittest
 from unittest import mock
 
-from rag.extraction import (CHECK_BY_HAND, MODEL_FIELDS, RESPONSE_SCHEMA, ModelReply, build_messages, extract,
-                            parse_json_reply)
+from rag.extraction import (CHECK_BY_HAND, MODEL_FIELDS, RESPONSE_SCHEMA, ModelReply, build_messages, check_by_hand,
+                            extract, extract_with_vote, parse_json_reply, vote)
 from rag.pipeline import answer_question
 
 QUESTION = "What were Institutional Securities' net revenues for the three months ended September 30, 2026?"
@@ -267,6 +267,68 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             answer_question("ms-20260930", QUESTION, retriever="bm52", chunk_ids=[QUARTERLY["chunk_id"]],
                             llm=fake_llm(GOOD))
+
+
+def chunk_order_llm(replies):
+    """An LLM whose reply depends on which chunk it sees first, and that counts its calls."""
+    def llm(messages):
+        llm.calls += 1
+        first_id = messages[1]["content"].split("[chunk_id: ", 1)[1].split("]", 1)[0]
+        return json.dumps(replies[first_id])
+    llm.calls = 0
+    return llm
+
+
+class VotingTests(unittest.TestCase):
+    def test_agreeing_runs_keep_the_answer(self):
+        self.assertEqual(vote(ANSWER, dict(ANSWER)), ANSWER)
+
+    def test_different_value_or_chunk_is_check_by_hand(self):
+        for changes in ({"value_usd": 31_790_000_000}, {"chunk_id": NINE_MONTH["chunk_id"]}):
+            result = vote(ANSWER, {**ANSWER, **changes})
+            self.assertEqual(result["status"], CHECK_BY_HAND)
+            self.assertIn(f"runs disagree on {next(iter(changes))}", result["reason"])
+
+    def test_eps_runs_must_agree_on_the_decimal_value(self):
+        eps = {**ANSWER, "value_usd": None, "value": "2.80", "unit": "USD/shares"}
+        self.assertEqual(vote(eps, dict(eps))["status"], "answered")
+        self.assertEqual(vote(eps, {**eps, "value": "2.81"})["status"], CHECK_BY_HAND)
+
+    def test_one_check_by_hand_is_enough(self):
+        result = vote(ANSWER, check_by_hand("no matching line"))
+        self.assertEqual(result["status"], CHECK_BY_HAND)
+        self.assertIn("second run returned check_by_hand (no matching line)", result["reason"])
+        first = check_by_hand("no matching line")
+        self.assertEqual(vote(first, ANSWER), first)
+
+    def test_second_run_sees_the_chunks_reversed(self):
+        llm = chunk_order_llm({QUARTERLY["chunk_id"]: GOOD, NINE_MONTH["chunk_id"]: GOOD})
+        answer, votes = extract_with_vote("MORGAN STANLEY", QUESTION, [QUARTERLY, NINE_MONTH], llm=llm)
+        self.assertEqual((answer, votes, llm.calls), (ANSWER, [ANSWER, ANSWER], 2))
+
+        # A model that answers from whichever chunk comes first is caught.
+        nine = {**GOOD, "value": 31790, "chunk_id": NINE_MONTH["chunk_id"],
+                "evidence": "Nine months ended September 30, 2026: $31,790 million"}
+        llm = chunk_order_llm({QUARTERLY["chunk_id"]: GOOD, NINE_MONTH["chunk_id"]: nine})
+        answer, votes = extract_with_vote("MORGAN STANLEY", QUESTION, [QUARTERLY, NINE_MONTH], llm=llm)
+        self.assertEqual(votes[0], ANSWER)
+        self.assertEqual(votes[1]["status"], CHECK_BY_HAND)  # nine months rejected by the period check
+        self.assertEqual(answer["status"], CHECK_BY_HAND)
+
+    def test_vote_llm_answers_the_second_run(self):
+        first, second = fake_llm(GOOD), fake_llm({**GOOD, "value": 10030, "evidence": GOOD["evidence"]})
+        answer, votes = extract_with_vote("MORGAN STANLEY", QUESTION, [QUARTERLY], llm=first, vote_llm=second)
+        self.assertEqual(votes[0], ANSWER)
+        self.assertIn("disagrees with evidence", votes[1]["reason"])
+        self.assertEqual(answer["status"], CHECK_BY_HAND)
+
+    def test_pipeline_keeps_both_runs(self):
+        result = answer_question("ms-20260930", QUESTION, chunk_ids=[QUARTERLY["chunk_id"], NINE_MONTH["chunk_id"]],
+                                 llm=fake_llm(GOOD), vote=True)
+        self.assertEqual(result["answer"], ANSWER)
+        self.assertEqual(result["votes"], [ANSWER, ANSWER])
+        self.assertNotIn("votes", answer_question("ms-20260930", QUESTION, chunk_ids=[QUARTERLY["chunk_id"]],
+                                                  llm=fake_llm(GOOD)))
 
 
 if __name__ == "__main__":

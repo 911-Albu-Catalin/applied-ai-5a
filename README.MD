@@ -198,3 +198,12 @@ The scorer prints two tables, one for all questions and one for `used_in_develop
 | Coverage          | Answered questions out of all questions                                                                                                                                                                                                  |
 | Citation validity | Answers whose chunk was retrieved, whose evidence is quoted from that chunk, and whose evidence parses back to the reported amount in the expected unit. |
 | Hit@5             | Answerable questions where one of the first five retrieved chunks contains the expected magnitude as printed. Dollar totals use millions or thousands with commas. EPS uses an unscaled decimal and accepts equivalent trailing zeros. This approximates retrieval quality because the key has no gold chunk IDs. |
+
+### Agreement voting
+
+```powershell
+py -m evaluation.score --split test --retriever bm25 --vote                       # same model, chunks reversed
+py -m evaluation.score --split test --retriever bm25 --vote --vote-model qwen/qwen3-8b  # second run on another model
+```
+
+With `--vote`, the pipeline extracts each answer twice. The second run gets the same retrieved chunks in reverse order. With `--vote-model`, it also uses another model. The pipeline answers only when both runs return the same `value_usd` (for EPS, the same `value` and `unit`) and the same `chunk_id`. Otherwise it returns `check_by_hand` with a reason that starts with `runs disagree`. Each prediction keeps both runs under `votes`, and `votes[0]` is the answer the pipeline gives without voting. The report adds a table for all questions and one for unseen questions. Each table shows precision, coverage and accuracy for run 1 alone (no voting), run 2 alone and the voted answer, and counts the run 1 answers that voting caught as wrong or lost although they were right. Voting doubles the LLM calls. `python -m rag.pipeline ... --vote` prints both runs for one question.
