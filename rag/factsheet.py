@@ -23,7 +23,8 @@ from rag.retrieval import load_chunks, retrieve
 
 MANIFEST = Path(__file__).resolve().parents[1] / "evaluation" / "filings.json"
 MAX_WORKERS = 4  # enough to hide LLM latency without flooding a local model server
-ROW_FIELDS = ("question", "metric", "period", "status", "value_shown", "value_usd", "evidence", "chunk_id", "reason")
+ROW_FIELDS = ("question", "metric", "period", "status", "value_shown", "value_usd", "value", "unit",
+              "evidence", "chunk_id", "reason")
 
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july",
            "august", "september", "october", "november", "december")
@@ -140,7 +141,7 @@ def answer_all(filing_id: str, questions: list[str], retriever: str, chunks_dir:
 def _row(question: dict, answer: dict) -> dict:
     row = {"question": question["question"], "metric": question["metric"], "period": question["period"],
            "status": answer.get("status"), "reason": answer.get("reason")}
-    row.update({field: answer.get(field) for field in ANSWER_FIELDS if field != "period"})
+    row.update({field: answer.get(field) for field in (*ANSWER_FIELDS, "value", "unit") if field != "period"})
     return {field: row.get(field) for field in ROW_FIELDS}
 
 

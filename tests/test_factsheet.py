@@ -97,6 +97,9 @@ class FactSheetTests(unittest.TestCase):
         for row in sheet["rows"]:
             self.assertEqual(tuple(row), ROW_FIELDS)
         net_income = sheet["rows"][0]
+        eps = [r for r in sheet["rows"] if r["metric"] == "diluted earnings per share"]
+        self.assertEqual([(r["value"], r["unit"], r["value_usd"]) for r in eps],
+                         [("3.03", "USD/shares", None), ("9.93", "USD/shares", None)])
         self.assertEqual((net_income["metric"], net_income["period"], net_income["status"]),
                          ("consolidated net income", "three months ended September 30, 2026", "answered"))
 

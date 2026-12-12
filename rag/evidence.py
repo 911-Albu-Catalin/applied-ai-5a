@@ -14,9 +14,10 @@ A table-row chunk is a header line ("section | table title | row > path") follow
 label, and the scale from the value, then the label, then the chunk header. Without a scale
 the number is plain dollars. Any other chunk (a paragraph) is read as a sentence.
 
-parse_evidence returns None unless the line holds exactly one whole-dollar figure. So a missing
+By default parse_evidence returns None unless the line holds exactly one whole-dollar figure. So a missing
 value ("—"), no number, more than one number, a percentage, a per-share amount, a share count
-or a number without a dollar sign all give None.
+or a number without a dollar sign all give None. In diluted EPS mode the evidence must identify
+diluted earnings per share and the parser reads an unscaled decimal in USD/shares.
 """
 
 from __future__ import annotations
@@ -73,6 +74,9 @@ NOT_AMOUNTS = re.compile(
 SCALE_NOTE = re.compile(rf"\bin\s+{SCALE_WORD}s?\b|\b{SCALE_WORD}s\s+of\s+(?:U\.?S\.?\s+)?dollars\b", re.I)
 DOLLARS = re.compile(r"\bdollars?\b|\bUSD\b", re.I)
 PER_SHARE = re.compile(r"\bper[\s-]+(?:\w+\s+){0,2}share\b|\bEPS\b", re.I)
+DILUTED_EPS = re.compile(r"\b(?:diluted (?:eps|earnings per (?:common )?share)|"
+                        r"earnings per diluted (?:common )?share)\b", re.I)
+EPS_UNIT = "USD/shares"
 SHARES = re.compile(r"\bshares\b", re.I)
 # "(Dollars in thousands, except per share data)" lists what the scale does NOT apply to.
 EXCEPT = re.compile(r"\bexcept\b[^()|>:]*", re.I)
@@ -104,11 +108,39 @@ def normalize_text(text):
     return " ".join(text.split()).lower()
 
 
-def parse_evidence(evidence, chunk):
-    """Read {value_usd, value_shown, period} from the evidence line quoted from `chunk`, or None.
+def diluted_eps_row(header):
+    """Recognize the diluted earnings row, including a 'Diluted' leaf under an EPS heading."""
+    if re.search(r"\badjusted\b|\bnon[- ]GAAP\b", header, re.I):
+        return False
+    path = normalize_text(header.rsplit(" | ", 1)[-1]).rstrip(" :")
+    if re.search(r"continuing operations|discontinued operations|weighted average", path):
+        return False
+    labels = path.split(" > ")
+    if DILUTED_EPS.fullmatch(labels[-1]):
+        return True
+    if len(labels) >= 3 and labels[-2] == "net income":
+        labels.pop(-2)
+    return (len(labels) >= 2 and labels[-1] == "diluted"
+            and re.match(r"(?:earnings|net income) per (?:common )?share\b", labels[-2]) is not None)
+
+
+def eps_reading(number, negative, shown, period):
+    value = number.replace(",", "")
+    return {"value_usd": None, "value": ("-" if negative else "") + value, "unit": EPS_UNIT,
+            "value_shown": shown, "period": period}
+
+
+def parsed_amount(reading):
+    """Exact numeric value of a verified reading, in its own unit."""
+    return Decimal(reading["value"]) if reading.get("unit") == EPS_UNIT else reading["value_usd"]
+
+
+def parse_evidence(evidence, chunk, *, diluted_eps=False):
+    """Read the amount and period from the quoted line, or return None for ambiguous evidence.
 
     value_usd is an int in plain dollars. value_shown is the figure as the chunk prints it, with
-    its scale ("$29,823 thousand"). period is the label as printed, or None if the line has none.
+    its scale ("$29,823 thousand"). For diluted EPS, value_usd is None and value is a decimal
+    string in USD/shares. period is the label as printed, or None if the line has none.
     When the evidence is part of one line of a table-row chunk (e.g. just "$20,338 million"),
     the whole line is read, so its column label still gives the period and scale.
     """
@@ -123,15 +155,17 @@ def parse_evidence(evidence, chunk):
         target = normalize_text(evidence)
         lines = [line for line in text.split("\n")[1:] if target in normalize_text(line)]
         if lines:
-            readings = [read_cell_line(line, header, evidence) for line in lines]
+            readings = [read_cell_line(line, header, evidence, diluted_eps) for line in lines]
             # Evidence like "$18 billion" can sit in two lines that read differently: ambiguous.
             if readings[0] is not None and all(r == readings[0] for r in readings):
                 return readings[0]
             return None
-    return read_sentence(evidence, header)
+        if diluted_eps:
+            return None
+    return read_sentence(evidence, header, diluted_eps)
 
 
-def read_cell_line(line, header, evidence):
+def read_cell_line(line, header, evidence, diluted_eps=False):
     """One "<column label>: <value>" line of a table-row chunk."""
     label, sep, value = line.rpartition(": ")
     if not sep:
@@ -146,16 +180,21 @@ def read_cell_line(line, header, evidence):
     row_path = header.rsplit(" | ", 1)[-1]
     # The chunker tags every value "per share" when the column says "except per share data";
     # it is a per-share amount only when the row or column itself is about one share.
-    if PER_SHARE.search(EXCEPT.sub(" ", f"{row_path} | {label}")):
-        return None
     if is_share_count(label):
         return None
     if not (match["dollar"] or match["dollar2"] or DOLLARS.search(label) or DOLLARS.search(header)):
         return None
+    negative = bool(match["sign"] in ("-", "−") or match["sign2"] or match["open"])
+    if diluted_eps:
+        if (not diluted_eps_row(header) or match["scale"] or re.fullmatch(YEAR, match["number"])
+                or re.search(r"\b(?:basic|change|increase|decrease)\b|%", label, re.I)):
+            return None
+        return eps_reading(match["number"], negative, value, label_period(label, header))
+    if PER_SHARE.search(EXCEPT.sub(" ", f"{row_path} | {label}")):
+        return None
 
     scale = (match["scale"] or "").lower() or last_scale(label) or last_scale(header)
-    value_usd = to_usd(match["number"], scale, negative=bool(
-        match["sign"] in ("-", "−") or match["sign2"] or match["open"]))
+    value_usd = to_usd(match["number"], scale, negative)
     if value_usd is None:
         return None
 
@@ -165,7 +204,7 @@ def read_cell_line(line, header, evidence):
     return {"value_usd": value_usd, "value_shown": shown, "period": label_period(label, header)}
 
 
-def read_sentence(evidence, header):
+def read_sentence(evidence, header, diluted_eps=False):
     """Evidence from a paragraph: exactly one amount once dates, years and form names are skipped."""
     masked = NOT_AMOUNTS.sub(lambda m: " " * len(m[0]), evidence)  # same length keeps positions
     tokens = DIGITS.findall(masked)
@@ -174,9 +213,18 @@ def read_sentence(evidence, header):
     match = next(TEXT_AMOUNT.finditer(masked), None)
     if not match or (match["number"] or match["pnumber"]) != tokens[0]:
         return None
-    if match["percent"] or PER_SHARE.search(EXCEPT.sub(" ", evidence)):
+    if match["percent"]:
         return None
     if not (match["dollar"] or match["pdollar"]):
+        return None
+    if diluted_eps:
+        if (not DILUTED_EPS.search(evidence) or match["scale"]
+                or re.search(r"\b(?:basic|adjusted|dividends?)\b|(?:continuing|discontinued) operations", evidence, re.I)):
+            return None
+        phrase = PERIOD_PHRASE.search(evidence)
+        return eps_reading(tokens[0], bool(match["sign"] or match["pnumber"]), match[0].strip(),
+                           phrase[0] if phrase else header_period(header))
+    if PER_SHARE.search(EXCEPT.sub(" ", evidence)):
         return None
 
     scale = (match["scale"] or "").lower() or last_scale(evidence) or last_scale(header)

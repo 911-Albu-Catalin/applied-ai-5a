@@ -10,7 +10,7 @@ the pipeline's prediction. --rescore recomputes the metrics from such a file wit
 the pipeline or the LLM again. Both print two tables, one for all questions and one for the
 questions with used_in_development == false, and save them next to the predictions as .md.
 
-A question is correct when the answer is "answered" with value_usd equal to the expected value,
+A question is correct when the answer is "answered" with the expected value in the key's unit,
 or when it is "check_by_hand" on an unanswerable question ("answerable": false in the key; a
 missing field means answerable).
 
@@ -18,10 +18,10 @@ missing field means answerable).
     Precision          correct answers / answered
     Coverage           answered / all questions
     Citation validity  answers whose chunk_id is among the retrieved chunks, whose evidence is
-                       quoted from that chunk and parses back to value_usd / answered
+                       quoted from that chunk and parses back to the answer in its unit / answered
     Hit@5              answerable questions where one of the first five retrieved chunks contains
-                       the expected value as a filing prints it (in millions or thousands, with
-                       commas) / answerable questions. Skipped for retriever "none" when nothing
+                       the expected value as a filing prints it (scaled totals or unscaled EPS)
+                       / answerable questions. Skipped for retriever "none" when nothing
                        was retrieved. An approximation: the answer key has no gold chunk ids.
 """
 
@@ -33,12 +33,12 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from pathlib import Path
 
 from evaluation.run import run_questions
-from rag.evidence import normalize_text, parse_evidence
+from rag.evidence import EPS_UNIT, normalize_text, parse_evidence, parsed_amount
 from rag.extraction import ANSWERED, CHECK_BY_HAND
 from rag.pipeline import CHUNKS_DIR, RETRIEVERS, answer_question, check_retriever
 from rag.retrieval import load_chunks
@@ -82,16 +82,28 @@ def is_answerable(key: dict) -> bool:
     return key.get("answerable") is not False
 
 
-def expected_usd(key: dict) -> Decimal:
+def expected_amount(key: dict) -> Decimal:
     value = key.get("expected_value")
     if value is None:
         raise ValueError(f"{key.get('question_id')}: answerable question without expected_value")
     return Decimal(str(value))
 
 
-def same_amount(value_usd, expected: Decimal) -> bool:
-    return isinstance(value_usd, (int, float)) and not isinstance(value_usd, bool) \
-        and Decimal(value_usd) == expected
+def same_amount(answer: dict, expected: Decimal, unit: str) -> bool:
+    if answer.get("unit", "USD") != unit:
+        return False
+    if unit == EPS_UNIT:
+        value = answer.get("value")
+        if not isinstance(value, str) or answer.get("value_usd") is not None:
+            return False
+        try:
+            number = Decimal(value)
+        except InvalidOperation:
+            return False
+        return number.is_finite() and number == expected
+    value = answer.get("value_usd")
+    return (unit == "USD" and isinstance(value, (int, float)) and not isinstance(value, bool)
+            and Decimal(value) == expected)
 
 
 def shown_forms(expected: Decimal) -> list[str]:
@@ -104,12 +116,15 @@ def shown_forms(expected: Decimal) -> list[str]:
             if amount >= scale and amount % scale == 0]
 
 
-def contains_number(text: str, number: str) -> bool:
+def contains_number(text: str, number: str, *, allow_trailing_zeros=False) -> bool:
     """True if `number` stands on its own in `text`: "5,420" is not in "$15,420" or "5,420.5"."""
-    return re.search(rf"(?<![\d,.]){re.escape(number)}(?!\d|[,.]\d)", text) is not None
+    pattern = re.escape(number)
+    if allow_trailing_zeros:
+        pattern += r"0*" if "." in number else r"(?:\.0+)?"
+    return re.search(rf"(?<![\d,.]){pattern}(?!\d|[,.]\d)", text) is not None
 
 
-def citation_valid(answer: dict, retrieved: list[str], filing_id: str, store: ChunkStore) -> bool:
+def citation_valid(answer: dict, retrieved: list[str], filing_id: str, store: ChunkStore, unit="USD") -> bool:
     chunk_id = answer.get("chunk_id")
     evidence = answer.get("evidence") or ""
     if chunk_id not in retrieved:
@@ -117,17 +132,25 @@ def citation_valid(answer: dict, retrieved: list[str], filing_id: str, store: Ch
     chunk = store.get(filing_id, chunk_id)
     if chunk is None or normalize_text(evidence) not in normalize_text(chunk["text"]):
         return False
-    parsed = parse_evidence(evidence, chunk)
-    return parsed is not None and parsed["value_usd"] == answer.get("value_usd")
+    parsed = parse_evidence(evidence, chunk, diluted_eps=unit == EPS_UNIT)
+    return parsed is not None and same_amount(answer, parsed_amount(parsed), unit)
 
 
-def retrieval_hit(expected: Decimal, retrieved: list[str], filing_id: str, store: ChunkStore) -> bool | None:
-    forms = shown_forms(expected)
-    if not forms:
-        return None  # not a whole number of thousands: no printed form to look for
+def retrieval_hit(expected: Decimal, retrieved: list[str], filing_id: str, store: ChunkStore, unit="USD") -> bool | None:
+    if unit == EPS_UNIT:
+        # 2.8 and 2.80 represent the same per-share amount in a filing.
+        amount = format(abs(expected), "f")
+        if "." in amount:
+            amount = amount.rstrip("0").rstrip(".")
+        forms = [amount]
+    else:
+        forms = shown_forms(expected)
+        if not forms:
+            return None
     for chunk_id in retrieved[:HIT_K]:
         chunk = store.get(filing_id, chunk_id)
-        if chunk and any(contains_number(chunk["text"], form) for form in forms):
+        if chunk and any(contains_number(chunk["text"], form, allow_trailing_zeros=unit == EPS_UNIT)
+                         for form in forms):
             return True
     return False
 
@@ -138,23 +161,24 @@ def judge(key: dict, prediction: dict, store: ChunkStore) -> Judgement:
     filing_id = key["filing_id"]
     answerable = is_answerable(key)
     answered = answer.get("status") == ANSWERED
+    unit = key.get("unit", "USD")
 
     if answerable:
-        expected = expected_usd(key)
-        correct = answered and same_amount(answer.get("value_usd"), expected)
+        expected = expected_amount(key)
+        correct = answered and same_amount(answer, expected, unit)
     else:
         correct = answer.get("status") == CHECK_BY_HAND
 
     if not answerable or (prediction.get("retriever") == "none" and not retrieved):
         hit = None
     else:
-        hit = retrieval_hit(expected, retrieved, filing_id, store)
+        hit = retrieval_hit(expected, retrieved, filing_id, store, unit)
 
     return Judgement(
         answerable=answerable,
         answered=answered,
         correct=correct,
-        citation_valid=citation_valid(answer, retrieved, filing_id, store) if answered else None,
+        citation_valid=citation_valid(answer, retrieved, filing_id, store, unit) if answered else None,
         hit=hit,
         unseen=key.get("used_in_development") is False,
     )
