@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from io import BytesIO
@@ -46,6 +47,31 @@ class FilingExplorerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No visible evidence"):
             save_upload(upload("quarter one.htm", "<html></html>"), self.folder)
 
+    def test_hosted_secrets_reach_first_chat_request(self):
+        question = "What were net revenues on the consolidated income statement for the three months ended September 30, 2026?"
+        evidence = "Three months ended September 30, 2026: $20,338 million"
+        reply = {"candidates": [evidence], "chunk_id": "ms-20260930-table-175-row-15-b01",
+                 "evidence": evidence, "value": 20338, "unit": "USD millions",
+                 "period": "Three months ended September 30, 2026", "status": "answered", "reason": None}
+        settings = {"LLM_API_KEY": "test-key", "LLM_BASE_URL": "https://example.invalid/v1",
+                    "LLM_MODEL": "test-model"}
+        with patch.dict(os.environ, dict.fromkeys(settings, "stale")), \
+                patch("rag.extraction.ChatModel.post", autospec=True) as post:
+            post.return_value = {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            app = AppTest.from_file(str(APP), default_timeout=30)
+            app.secrets.update(settings)
+            app.run()
+            app.selectbox[0].select(pipeline.CHUNKS_DIR / "ms-20260930.jsonl").run()
+            post.assert_not_called()
+            app.chat_input[0].set_value(question).run()
+            self.assertFalse(app.exception)
+            post.assert_called_once()
+            client, route, payload = post.call_args.args
+            self.assertEqual((client.api_key, client.base_url), ("test-key", "https://example.invalid/v1"))
+            self.assertEqual((route, payload["model"]), ("/chat/completions", "test-model"))
+            self.assertEqual(app.metric[0].value, "$20,338 million")
+            self.assertEqual(app.code[0].value, reply["chunk_id"])
+
     def test_sec_import_selects_filing_and_reuses_session_copy(self):
         address = "https://www.sec.gov/Archives/edgar/data/123/456/sample.html"
         with patch.object(pipeline, "CHUNKS_DIR", self.folder), patch("scripts.download_filings.SecClient") as client:
@@ -78,11 +104,13 @@ class FilingExplorerTests(unittest.TestCase):
         path.write_text(json.dumps(cover) + "\n" + json.dumps(chunk), encoding="utf-8")
         other = self.folder / "z-other.jsonl"
         other.write_text(json.dumps(chunk), encoding="utf-8")
-        answer = {"status": "answered", "value": 42, "unit": "USD millions",
+        answer = {"status": "answered", "candidates": [evidence], "reason": None, "value": 42, "unit": "USD millions",
                   "period": "2026", "chunk_id": "sample-p1", "evidence": evidence}
+        missing = dict.fromkeys(answer)
+        missing.update(status="check_by_hand", candidates=[], reason="Missing quarter")
         with patch.object(pipeline, "CHUNKS_DIR", self.folder), patch("rag.extraction.ChatModel") as model:
             model.return_value.side_effect = [
-                json.dumps(answer), json.dumps({"status": "check_by_hand", "reason": "Missing quarter"}),
+                json.dumps(answer), json.dumps(missing),
                 ConnectionRefusedError("Model offline"),
             ]
             app = AppTest.from_file(str(APP), default_timeout=20).run()
@@ -95,7 +123,7 @@ class FilingExplorerTests(unittest.TestCase):
             self.assertEqual(app.warning[0].value, "Missing quarter")
             app.chat_input[0].set_value("Try again").run()
             self.assertIn("Model offline", app.error[0].value)
-            model.return_value.side_effect = lambda _: json.dumps({"status": "check_by_hand", "reason": "Missing figure"})
+            model.return_value.side_effect = lambda _: json.dumps(dict(missing, reason="Missing figure"))
             app.button[0].click().run()
             sheet, markdown = app.session_state["fact_sheets"][(path, "bm25")]
             self.assertEqual(sheet["company"], "Example Co")
