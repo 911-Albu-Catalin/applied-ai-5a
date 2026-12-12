@@ -45,19 +45,18 @@ class DenseRetriever:
         return cls(load_chunks(jsonl_path), model)
 
     def search(self, question: str, k: int = DEFAULT_TOP_K) -> list[dict]:
-        """Return the top-k chunks as dicts with rank, chunk_id, score and original text."""
+        """Return the top-k chunks: each is the full chunk record plus its rank and score.
+
+        The whole record is kept (type, section, filing_metadata, ...) because rag.evidence
+        needs "type" to read a table row together with its column labels.
+        """
         q = self.model.encode(
             self.query_prefix + question, normalize_embeddings=True, convert_to_numpy=True
         )
         scores = self.vectors @ q
         order = np.argsort(-scores)[:k]
         return [
-            {
-                "rank": rank,
-                "chunk_id": self.chunk_ids[i],
-                "score": float(scores[i]),
-                "text": self.chunks[i]["text"],
-            }
+            {**self.chunks[i], "rank": rank, "score": float(scores[i])}
             for rank, i in enumerate(order, 1)
         ]
 

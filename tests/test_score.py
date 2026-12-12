@@ -158,7 +158,15 @@ class MetricTests(unittest.TestCase):
             ("Coverage", 2, 4),
             ("Citation validity", 1, 2),
             ("Hit@5", 2, 3),
+            ("Hit@20", 2, 3),
         ])
+
+    def test_hit_at_20_reaches_past_the_first_five_chunks(self):
+        # the value's row comes after the first five: a miss at 5, a hit at 20 (what the LLM is given)
+        retrieved = [NET_INCOME_ROW, *OTHER_ROWS, NET_REVENUES_ROW]
+        self.assertGreater(retrieved.index(NET_REVENUES_ROW), 4)
+        j = judge(key(), prediction(check_by_hand("x"), retrieved=retrieved), STORE)
+        self.assertEqual((j.hit, j.hit_wide), (False, True))
 
     def test_empty_subset_shows_n_a(self):
         text = report([{"key": key(unseen=False), "prediction": prediction(answered())}], "dev", STORE)

@@ -23,6 +23,8 @@ missing field means answerable).
                        the expected value as a filing prints it (scaled totals or unscaled EPS)
                        / answerable questions. Skipped for retriever "none" when nothing
                        was retrieved. An approximation: the answer key has no gold chunk ids.
+    Hit@20             the same over the first 20 retrieved chunks, which is all the LLM is given
+                       (rag.retrieval.DEFAULT_TOP_K). Runs saved with k=5 can only score 5 here.
 """
 
 from __future__ import annotations
@@ -41,13 +43,14 @@ from evaluation.run import run_questions
 from rag.evidence import EPS_UNIT, normalize_text, parse_evidence, parsed_amount
 from rag.extraction import ANSWERED, CHECK_BY_HAND
 from rag.pipeline import CHUNKS_DIR, RETRIEVERS, answer_question, check_retriever
-from rag.retrieval import load_chunks
+from rag.retrieval import DEFAULT_TOP_K, load_chunks
 
 EVALUATION_DIR = Path(__file__).resolve().parent
 ANSWER_KEYS_DIR = EVALUATION_DIR / "answer_keys"
 RESULTS_DIR = EVALUATION_DIR / "results"
 SPLITS = ("dev", "test")
 HIT_K = 5
+HIT_K_WIDE = DEFAULT_TOP_K  # every chunk the LLM sees
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +65,7 @@ class Judgement:
     citation_valid: bool | None  # None when the question was not answered
     hit: bool | None  # None when hit@5 does not apply
     unseen: bool  # used_in_development == false
+    hit_wide: bool | None = None  # hit over the first HIT_K_WIDE chunks
 
 
 class ChunkStore:
@@ -136,7 +140,8 @@ def citation_valid(answer: dict, retrieved: list[str], filing_id: str, store: Ch
     return parsed is not None and same_amount(answer, parsed_amount(parsed), unit)
 
 
-def retrieval_hit(expected: Decimal, retrieved: list[str], filing_id: str, store: ChunkStore, unit="USD") -> bool | None:
+def retrieval_hit(expected: Decimal, retrieved: list[str], filing_id: str, store: ChunkStore, unit="USD",
+                  k: int = HIT_K) -> bool | None:
     if unit == EPS_UNIT:
         # 2.8 and 2.80 represent the same per-share amount in a filing.
         amount = format(abs(expected), "f")
@@ -147,7 +152,7 @@ def retrieval_hit(expected: Decimal, retrieved: list[str], filing_id: str, store
         forms = shown_forms(expected)
         if not forms:
             return None
-    for chunk_id in retrieved[:HIT_K]:
+    for chunk_id in retrieved[:k]:
         chunk = store.get(filing_id, chunk_id)
         if chunk and any(contains_number(chunk["text"], form, allow_trailing_zeros=unit == EPS_UNIT)
                          for form in forms):
@@ -170,9 +175,10 @@ def judge(key: dict, prediction: dict, store: ChunkStore) -> Judgement:
         correct = answer.get("status") == CHECK_BY_HAND
 
     if not answerable or (prediction.get("retriever") == "none" and not retrieved):
-        hit = None
+        hit = hit_wide = None
     else:
         hit = retrieval_hit(expected, retrieved, filing_id, store, unit)
+        hit_wide = retrieval_hit(expected, retrieved, filing_id, store, unit, k=HIT_K_WIDE)
 
     return Judgement(
         answerable=answerable,
@@ -180,6 +186,7 @@ def judge(key: dict, prediction: dict, store: ChunkStore) -> Judgement:
         correct=correct,
         citation_valid=citation_valid(answer, retrieved, filing_id, store, unit) if answered else None,
         hit=hit,
+        hit_wide=hit_wide,
         unseen=key.get("used_in_development") is False,
     )
 
@@ -198,6 +205,7 @@ def metrics(judgements: list[Judgement]) -> list[tuple[str, int, int]]:
         ("Coverage", len(answered), len(judgements)),
         ("Citation validity", sum(bool(j.citation_valid) for j in answered), len(answered)),
         (f"Hit@{HIT_K}", sum(bool(j.hit) for j in eligible), len(eligible)),
+        (f"Hit@{HIT_K_WIDE}", sum(bool(j.hit_wide) for j in eligible), len(eligible)),
     ]
 
 

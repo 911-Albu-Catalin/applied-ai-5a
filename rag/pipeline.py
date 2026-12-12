@@ -95,7 +95,7 @@ def main() -> None:
     parser.add_argument("--question", required=True)
     parser.add_argument("--retriever", choices=RETRIEVERS, default=DEFAULT_RETRIEVER,
                         help=f"search method (default {DEFAULT_RETRIEVER})")
-    parser.add_argument("-k", type=int, default=DEFAULT_TOP_K, help="chunks to retrieve (default 5)")
+    parser.add_argument("-k", type=int, default=DEFAULT_TOP_K, help=f"chunks to retrieve (default {DEFAULT_TOP_K})")
     parser.add_argument("--chunk-ids", nargs="+", help="skip retrieval and use exactly these chunks")
     parser.add_argument("--chunks-dir", default=CHUNKS_DIR, help="folder holding <filing-id>.jsonl")
     parser.add_argument("--show-chunks", action="store_true", help="also print the chunks given to the model")

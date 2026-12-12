@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from rag.evidence import parse_evidence
 from rag.retrieval import METHODS, retrieve
 
 
@@ -16,9 +17,16 @@ CHUNKS = [
     {"chunk_id": "c4", "section": "Risk Factors", "text": "Our business depends on demand for cloud services and devices."},
     {"chunk_id": "c5", "section": "Segments", "text": "The Intelligent Cloud segment reported operating income of $3.03 billion."},
     {"chunk_id": "c6", "section": "Employees", "text": "We employed approximately 228,000 people as of June 30, 2026."},
+    # A table row as the chunker writes it: "type" tells rag.evidence to read the column labels.
+    {"chunk_id": "c7", "type": "table_row", "section": "Income statement",
+     "filing_metadata": {"company_name": "Example Co"},
+     "text": "INCOME STATEMENT | Earnings per share > Diluted:\n"
+             "Three months ended September 30, 2026 | (Dollars in thousands, except per share data): $0.51 per share\n"
+             "Three months ended September 30, 2025 | (Dollars in thousands, except per share data): $0.46 per share"},
 ]
+EPS_QUESTION = "What were diluted earnings per share for the three months ended September 30, 2026?"
 QUESTION = "What was total revenue for the quarter?"
-RESULT_KEYS = {"rank", "chunk_id", "score", "text"}
+HIT_KEYS = {"rank", "score"}
 
 HAS_DENSE = importlib.util.find_spec("sentence_transformers") is not None
 
@@ -36,12 +44,12 @@ class RetrievalTests(unittest.TestCase):
 
     def assert_valid_results(self, results, k):
         self.assertEqual(len(results), k)
-        known = {c["chunk_id"]: c["text"] for c in CHUNKS}
+        known = {c["chunk_id"]: c for c in CHUNKS}
         for rank, r in enumerate(results, 1):
-            self.assertEqual(set(r), RESULT_KEYS)
+            # the whole chunk record, plus rank and score
+            self.assertEqual({k: v for k, v in r.items() if k not in HIT_KEYS}, known[r["chunk_id"]])
             self.assertEqual(r["rank"], rank)
             self.assertIsInstance(r["score"], float)
-            self.assertEqual(r["text"], known[r["chunk_id"]])
         scores = [r["score"] for r in results]
         self.assertEqual(scores, sorted(scores, reverse=True))
         self.assertEqual(len({r["chunk_id"] for r in results}), k)
@@ -58,8 +66,9 @@ class RetrievalTests(unittest.TestCase):
     def test_dense_returns_k_chunks_in_bm25_shape(self):
         dense = retrieve(self.path, QUESTION, k=3, method="dense")
         bm25 = retrieve(self.path, QUESTION, k=3, method="bm25")
+        # same shape: both return each full chunk record plus rank and score
         self.assert_valid_results(dense, 3)
-        self.assertEqual([set(r) for r in dense], [set(r) for r in bm25])
+        self.assert_valid_results(bm25, 3)
         self.assertEqual(dense[0]["chunk_id"], "c1")
 
     @unittest.skipUnless(HAS_DENSE, "sentence-transformers not installed")
@@ -97,6 +106,18 @@ class RetrievalTests(unittest.TestCase):
         self.assertIs(hybrid, get_hybrid_retriever(self.path))
         self.assertIs(hybrid.bm25, get_retriever(self.path))
         self.assertIs(hybrid.dense, get_dense_retriever(self.path))
+
+    def test_retrieved_table_row_still_parses_as_a_table_row(self):
+        # Regression: hits used to drop "type", so the evidence parser read table rows as
+        # sentences and rejected every diluted EPS answer.
+        evidence = "Three months ended September 30, 2026 | (Dollars in thousands, except per share data): $0.51 per share"
+        methods = METHODS if HAS_DENSE else ("bm25",)
+        for method in methods:
+            with self.subTest(method=method):
+                hits = {r["chunk_id"]: r for r in retrieve(self.path, EPS_QUESTION, k=len(CHUNKS), method=method)}
+                self.assertEqual(hits["c7"]["type"], "table_row")
+                parsed = parse_evidence(evidence, hits["c7"], diluted_eps=True)
+                self.assertEqual((parsed["value"], parsed["period"]), ("0.51", "Three months ended September 30, 2026"))
 
     def test_k_larger_than_corpus_returns_all_chunks(self):
         self.assert_valid_results(retrieve(self.path, QUESTION, k=50, method="bm25"), len(CHUNKS))

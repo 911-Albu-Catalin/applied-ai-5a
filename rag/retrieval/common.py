@@ -3,7 +3,9 @@
 import json
 from pathlib import Path
 
-DEFAULT_TOP_K = 5
+# 20, not 5: in a 1,300-5,300 chunk filing the right table row was in the top 5 for only
+# about 1 in 5 test questions, and in the top 20 for about half (see evaluation/results).
+DEFAULT_TOP_K = 20
 
 
 def load_chunks(jsonl_path: str | Path) -> list[dict]:

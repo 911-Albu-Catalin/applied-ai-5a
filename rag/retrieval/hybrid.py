@@ -36,17 +36,17 @@ class HybridRetriever:
         return cls(get_retriever(jsonl_path), get_dense_retriever(jsonl_path, model))
 
     def search(self, question: str, k: int = DEFAULT_TOP_K) -> list[dict]:
-        """Return the top-k chunks as dicts with rank, chunk_id, score (fused) and original text."""
+        """Return the top-k chunks: the full chunk record plus its rank and fused score."""
         fused: dict[str, float] = {}
-        texts: dict[str, str] = {}
+        records: dict[str, dict] = {}
         for retriever in (self.bm25, self.dense):
             for r in retriever.search(question, self.candidates):
                 fused[r["chunk_id"]] = fused.get(r["chunk_id"], 0.0) + 1.0 / (self.rrf_k + r["rank"])
-                texts[r["chunk_id"]] = r["text"]
+                records[r["chunk_id"]] = r
         # stable sort: equal scores keep first-seen order (BM25 before dense)
         order = sorted(fused, key=fused.__getitem__, reverse=True)[:k]
         return [
-            {"rank": rank, "chunk_id": cid, "score": fused[cid], "text": texts[cid]}
+            {**records[cid], "rank": rank, "score": fused[cid]}
             for rank, cid in enumerate(order, 1)
         ]
 

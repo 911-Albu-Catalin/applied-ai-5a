@@ -10,7 +10,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Search over one filing's chunks.")
     parser.add_argument("jsonl", help="path to the filing's chunks .jsonl")
     parser.add_argument("question", help="question to search for")
-    parser.add_argument("-k", type=int, default=DEFAULT_TOP_K, help="number of results (default 5)")
+    parser.add_argument("-k", type=int, default=DEFAULT_TOP_K, help=f"number of results (default {DEFAULT_TOP_K})")
     parser.add_argument(
         "-m", "--method", choices=METHODS, default="bm25", help="retrieval method (default bm25)"
     )

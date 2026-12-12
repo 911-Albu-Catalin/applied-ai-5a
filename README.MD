@@ -7,7 +7,7 @@ This repository is for the Applied AI group project, Proposal 5A, _The number is
 ## How the pipeline works
 
 1. **Chunk the report.** Split the SEC filing into searchable passages and table rows. Give each chunk an ID. Keep the table title, column dates, and units with each row so that a number can be traced to the right period.
-2. **Search for evidence.** Given a question, use BM25 to retrieve the five most relevant chunks from the selected filing. We’ll compare BM25 with semantic search using `all-MiniLM-L6-v2` on the same questions.
+2. **Search for evidence.** Given a question, retrieve the 20 most relevant chunks from the selected filing with BM25, semantic search or a hybrid of both. We’ll compare BM25 with semantic search using `all-MiniLM-L6-v2` on the same questions.
 3. **Extract the answer.** Give the question and retrieved chunks to an LLM. It cites the supporting chunk ID and the exact line that holds the figure, or returns `check_by_hand`. Python then reads the value and period from that line (see [Answer format](#answer-format)).
 
 For example, a filing might show quarterly revenue and nine-month revenue in the same row. To answer “What was revenue for the three months ended September 30?”, the pipeline needs both the revenue row and the column header that identifies the three-month period.
@@ -171,7 +171,7 @@ We use two representations of the same SEC filing. The pipeline searches the **r
 
 For each evaluation question, the pipeline receives only the question and the filing ID. After it returns an answer, we check:
 
-- **Retrieval:** Did the top five chunks include evidence for the requested figure and period?
+- **Retrieval:** Did the top five chunks, or the 20 the LLM is given, include evidence for the requested figure and period?
 - **Extraction:** Does the returned value match the expected answer after accounting for units? For example, `$5 million` and `$5,000,000` are equivalent.
 - **Citation:** Does the cited passage or table row support the answer?
 - **Coverage:** What fraction of questions received an answer, and how many were marked `check_by_hand`?
@@ -198,3 +198,4 @@ The scorer prints two tables, one for all questions and one for `used_in_develop
 | Coverage          | Answered questions out of all questions                                                                                                                                                                                                  |
 | Citation validity | Answers whose chunk was retrieved, whose evidence is quoted from that chunk, and whose evidence parses back to the reported amount in the expected unit. |
 | Hit@5             | Answerable questions where one of the first five retrieved chunks contains the expected magnitude as printed. Dollar totals use millions or thousands with commas. EPS uses an unscaled decimal and accepts equivalent trailing zeros. This approximates retrieval quality because the key has no gold chunk IDs. |
+| Hit@20            | The same check over the first 20 retrieved chunks, which is everything the LLM is given. Runs saved before the change to 20 chunks retrieved only five. |

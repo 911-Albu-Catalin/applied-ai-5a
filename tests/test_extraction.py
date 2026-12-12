@@ -7,6 +7,7 @@ from unittest import mock
 from rag.extraction import (ANSWERED, CHECK_BY_HAND, MODEL_FIELDS, RESPONSE_SCHEMA, ModelReply, build_messages, extract,
                             parse_json_reply)
 from rag.pipeline import answer_question
+from rag.retrieval import DEFAULT_TOP_K
 
 QUESTION = "What were Institutional Securities' net revenues for the three months ended September 30, 2026?"
 QUARTERLY = {
@@ -235,7 +236,7 @@ class PipelineTests(unittest.TestCase):
         result = answer_question("ms-20260930", QUESTION, llm=fake_llm(GOOD))
         self.assertEqual(list(result), ["filing_id", "question", "retriever", "retrieved_chunk_ids", "answer"])
         self.assertEqual(result["retriever"], "bm25")
-        self.assertEqual(len(result["retrieved_chunk_ids"]), 5)
+        self.assertEqual(len(result["retrieved_chunk_ids"]), DEFAULT_TOP_K)
         self.assertIn(QUARTERLY["chunk_id"], result["retrieved_chunk_ids"])
         self.assertEqual(result["answer"], ANSWER)
 
