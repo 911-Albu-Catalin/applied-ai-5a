@@ -35,20 +35,33 @@ QUARTER_END_PHRASES = (
     re.compile(r"quarterly\s+period\s+ended\s+" + _DATE, re.I),
     re.compile(r"10-Q\s+for\s+the\s+quarter\s+ended\s+" + _DATE, re.I),
 )
+LATEST_QUARTER_PHRASE = re.compile(r"(?:three\s+months|quarter)\s+ended\s+" + _DATE, re.I)
 
 
 # ---------------------------------------------------------------------------
 # Periods
 # ---------------------------------------------------------------------------
 
+def _parse(match) -> date:
+    month, day, year = match.groups()[-3:]
+    return date(int(year), _MONTHS.index(month.lower()) + 1, int(day))
+
+
 def cover_period_end(chunks: list[dict]) -> date:
-    """Quarter-end date from the first "quarterly period ended <date>" in the filing."""
+    """Quarter-end date: the iXBRL cover date, else the cover wording, else the latest "quarter ended"."""
+    for chunk in chunks:
+        match = re.fullmatch(_DATE, (chunk.get("filing_metadata") or {}).get("period_end", "").strip(), re.I)
+        if match:
+            return _parse(match)
     for phrase in QUARTER_END_PHRASES:
         for chunk in chunks:
             match = phrase.search(chunk.get("text", ""))
             if match:
-                month, day, year = match.groups()
-                return date(int(year), _MONTHS.index(month.lower()) + 1, int(day))
+                return _parse(match)
+    # Chunks made before period_end was recorded, whose bold cover line became a heading (Uber).
+    dates = [_parse(m) for chunk in chunks for m in LATEST_QUARTER_PHRASE.finditer(chunk.get("text", ""))]
+    if dates:
+        return max(dates)
     raise ValueError('no "quarterly period ended <date>" found in the filing; is it a 10-Q?')
 
 

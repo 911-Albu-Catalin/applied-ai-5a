@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from rag.chunking import FilingReader, pieces, prepare, write_filing
+from rag.chunking import FilingReader, period_end, pieces, prepare, write_filing
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "data/fillings/ms-20260930.htm"
@@ -35,6 +35,15 @@ class ChunkingTests(unittest.TestCase):
         self.assertTrue(all(r["section"] == "Operations" for r in chunks))
         self.assertTrue(all(r["filing_metadata"]["company_name"] == "Example Co" for r in chunks))
         self.assertNotIn("secret", "".join(r["text"] for r in chunks))
+
+    def test_period_end_survives_a_bold_cover_line(self):
+        soup, company = prepare(b"""<body><div><span style="font-weight:700;font-size:11pt">For the quarterly
+            period ended <ix:nonNumeric name="dei:DocumentPeriodEndDate">September&#160;30, 2026</ix:nonNumeric>
+            </span></div><div><span style="font-weight:700;font-size:11pt">OR</span></div>
+            <p>Body text.</p></body>""")
+        chunks = list(FilingReader("sample", company, period_end(soup)).read(soup.body))
+        self.assertNotIn("quarterly period", "".join(r["text"] for r in chunks))  # lost as a heading
+        self.assertTrue(all(r["filing_metadata"]["period_end"] == "September 30, 2026" for r in chunks))
 
     def test_sentence_splits_and_headings(self):
         sentence = "The figure increased by ten percent."

@@ -52,6 +52,12 @@ def prepare(html):
     return soup, company
 
 
+def period_end(soup):
+    """The inline XBRL dei:DocumentPeriodEndDate as shown, or "" (a styled cover line can be lost as a heading)."""
+    tag = soup.find(attrs={"name": re.compile(r":DocumentPeriodEndDate$", re.I)})
+    return visible(tag) if tag else ""
+
+
 def blocks(node):
     """Emit direct prose around nested blocks once, in reading order."""
     inline = []
@@ -111,9 +117,11 @@ def pieces(paragraph, limit=200):
 
 
 class FilingReader:
-    def __init__(self, filing_id, company):
+    def __init__(self, filing_id, company, period_end=""):
         self.filing_id = filing_id
         self.metadata = {"company_name": company}
+        if period_end:
+            self.metadata["period_end"] = period_end
         self.headings = {}
         self.page_heading = ""
         self.paragraph = 0
@@ -237,7 +245,7 @@ def write_filing(source, filing_id, output):
     if source.resolve() == output.resolve():
         raise ValueError("Choose different input and output paths")
     soup, company = prepare(source.read_bytes())
-    reader = FilingReader(filing_id, company)
+    reader = FilingReader(filing_id, company, period_end(soup))
     counts = Counter()
     output.parent.mkdir(parents=True, exist_ok=True)
     temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",

@@ -40,6 +40,16 @@ class PeriodTests(unittest.TestCase):
                   {"text": "I have reviewed this quarterly report on Form 10-Q for the quarter ended June 30, 2026"}]
         self.assertEqual(cover_period_end(chunks), date(2026, 6, 30))
 
+    def test_period_end_from_the_chunk_metadata(self):
+        chunks = [{"text": "FORM 10-Q", "filing_metadata": {"period_end": "September\xa030, 2026"}}]
+        self.assertEqual(cover_period_end(chunks), date(2026, 9, 30))
+
+    def test_latest_quarter_ended_when_the_cover_line_is_lost(self):
+        chunks = [{"text": "Three months ended September 30, 2025 | 1,200"},
+                  {"text": "during the quarter ended September 30, 2026 that have materially affected"},
+                  {"text": "for the three months ended June 30, 2026"}]
+        self.assertEqual(cover_period_end(chunks), date(2026, 9, 30))
+
     def test_no_quarter_end(self):
         with self.assertRaises(ValueError):
             cover_period_end([{"text": "Annual report for the year ended December 31, 2025"}])
