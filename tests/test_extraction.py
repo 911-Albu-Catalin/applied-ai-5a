@@ -4,7 +4,8 @@ import json
 import unittest
 from unittest import mock
 
-from rag.extraction import CHECK_BY_HAND, build_messages, extract, parse_json_reply
+from rag.extraction import (CHECK_BY_HAND, MODEL_FIELDS, RESPONSE_SCHEMA, ModelReply, build_messages, extract,
+                            parse_json_reply)
 from rag.pipeline import answer_question
 
 QUESTION = "What were Institutional Securities' net revenues for the three months ended September 30, 2026?"
@@ -21,6 +22,8 @@ NINE_MONTH = {
             "Nine months ended September 30, 2025: $25,149 million\nReported change: +26%",
 }
 GOOD = {
+    "candidates": ["Three months ended September 30, 2026: $10,029 million",
+                   "Nine months ended September 30, 2026: $31,790 million"],
     "status": "answered",
     "value": 10029,
     "unit": "USD millions",
@@ -104,7 +107,7 @@ class ExtractionTests(unittest.TestCase):
             self.assertIn(f"[chunk_id: {chunk['chunk_id']}]\n{chunk['text']}", user)
 
     def test_model_check_by_hand_is_kept(self):
-        out = run({**{k: None for k in GOOD}, "status": "check_by_hand", "reason": "only nine-month"},
+        out = run({**GOOD, **{k: None for k in MODEL_FIELDS}, "status": "check_by_hand", "reason": "only nine-month"},
                   chunks=[NINE_MONTH])
         self.assertEqual(out["status"], CHECK_BY_HAND)
         self.assertEqual(out["reason"], "only nine-month")
@@ -173,9 +176,43 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(out["period"], "Three months ended September 30, 2026")
         self.assertEqual(out["value_shown"], "$10,029 million")
 
-    def test_missing_fields_and_bad_status(self):
-        self.assertIn("missing unit", run({**GOOD, "unit": None})["reason"])
-        self.assertIn("invalid status", run({**GOOD, "status": "maybe"})["reason"])
+    def test_missing_fields(self):
+        # null is allowed by the schema, so this passes the shape check and fails the answer check.
+        self.assertEqual(run({**GOOD, "unit": None})["reason"], "answer is missing unit")
+        self.assertEqual(run({**GOOD, "evidence": ""})["reason"], "answer is missing evidence")
+
+    def test_wrong_shape_becomes_check_by_hand(self):
+        cases = {
+            "bad status": ({**GOOD, "status": "maybe"}, "status: Input should be 'answered' or 'check_by_hand'"),
+            "value as string": ({**GOOD, "value": "10,029"}, "value: Input should be a valid number"),
+            "value as bool": ({**GOOD, "value": True}, "value: Input should be a valid number"),
+            "missing key": ({k: v for k, v in GOOD.items() if k != "reason"}, "reason: Field required"),
+            "missing candidates": ({k: v for k, v in GOOD.items() if k != "candidates"},
+                                   "candidates: Field required"),
+            "bad candidate": ({**GOOD, "candidates": ["ok", 7]}, "candidates.1: Input should be a valid string"),
+            "extra key": ({**GOOD, "confidence": 0.9}, "confidence: Extra inputs are not permitted"),
+            "chunk_id as number": ({**GOOD, "chunk_id": 29}, "chunk_id: Input should be a valid string"),
+        }
+        for name, (reply, detail) in cases.items():
+            with self.subTest(name):
+                out = run(reply)
+                self.assertEqual(list(out), list(ANSWER))
+                self.assertEqual(out["status"], CHECK_BY_HAND)
+                self.assertTrue(out["reason"].startswith("model reply has the wrong shape: "), out["reason"])
+                self.assertIn(detail, out["reason"])
+                self.assertNotIn("https://", out["reason"])  # no pydantic docs links in the reason
+
+    def test_whole_number_value_is_shown_without_decimals(self):
+        self.assertEqual(run({**GOOD, "value": 10029.0}), ANSWER)
+        out = run({**GOOD, "value": 10028})
+        self.assertEqual(out["reason"], "model value 10028 USD millions disagrees with evidence $10,029 million")
+
+    def test_model_reply_mirrors_response_schema(self):
+        schema = ModelReply.model_json_schema()
+        self.assertEqual(list(ModelReply.model_fields), list(RESPONSE_SCHEMA["properties"]))
+        self.assertEqual(set(schema["required"]), set(RESPONSE_SCHEMA["required"]))
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(schema["properties"]["status"]["enum"], RESPONSE_SCHEMA["properties"]["status"]["enum"])
 
     def test_unparseable_reply(self):
         self.assertIn("could not parse", run("I think it is about 10 billion.")["reason"])
@@ -184,9 +221,6 @@ class ExtractionTests(unittest.TestCase):
         reply = "<think>quarterly row it is</think>\n```json\n" + json.dumps(GOOD) + "\n```"
         self.assertEqual(run(reply)["status"], "answered")
         self.assertEqual(parse_json_reply("Sure! " + json.dumps(GOOD))["value"], 10029)
-
-    def test_value_given_as_string(self):
-        self.assertEqual(run({**GOOD, "value": "10,029"})["value_usd"], 10_029_000_000)
 
     def test_no_chunks(self):
         self.assertEqual(extract("X", QUESTION, [], llm=fake_llm(GOOD))["status"], CHECK_BY_HAND)

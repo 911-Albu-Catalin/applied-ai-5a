@@ -11,8 +11,8 @@ from http.client import HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
-from urllib.parse import urljoin
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from lxml import etree, html
 
@@ -23,17 +23,61 @@ ARCHIVES = "https://www.sec.gov/Archives/edgar/data/"
 XBRL_ROOT = "{http://www.xbrl.org/2003/instance}xbrl"
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class SecClient:
-    def __init__(self, user_agent):
+    def __init__(self, user_agent, *, follow_redirects=True):
         self.user_agent = user_agent
         self.last_request = 0.0
+        self.open = urlopen if follow_redirects else build_opener(_NoRedirect).open
 
     def get(self, url):
         time.sleep(max(0, 0.25 - (time.monotonic() - self.last_request)))
         self.last_request = time.monotonic()
         request = Request(url, headers={"User-Agent": self.user_agent})
-        with urlopen(request, timeout=60) as response:
+        with self.open(request, timeout=60) as response:
             return response.read()
+
+
+def filing_url(value):
+    """Canonical HTTPS archive URL for a direct filing, index, or SEC inline viewer link."""
+    url = urlsplit(value.strip())
+    if url.scheme == "https" and url.netloc.lower() in {"sec.gov", "www.sec.gov"}:
+        path = url.path
+        if path in {"/ix", "/ixviewer/doc/action", "/ixviewer/ix.html"}:
+            docs = parse_qs(url.query).get("doc", [])
+            path = docs[0] if len(docs) == 1 else ""
+        if re.fullmatch(r"/Archives/edgar/data/[0-9]+/[0-9]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?i:html?)", path):
+            return "https://www.sec.gov" + path
+    raise ValueError("Paste an HTTPS EDGAR filing document or filing index URL from sec.gov.")
+
+
+def report_html(client, url):
+    content = client.get(url)
+    if not re.search(br"<html\b", content, re.I):
+        raise ValueError(f"Invalid HTML report at {url}")
+    return content
+
+
+def download_filing_html(client, url):
+    """Return the document filename and HTML, resolving 10-Q/K filing indexes."""
+    url = filing_url(url)
+    if url.lower().endswith(("-index.htm", "-index.html")):
+        base = url.rsplit("/", 1)[0] + "/"
+        index = html.fromstring(report_html(client, url))
+        for row in index.xpath("//tr"):
+            cells = row.xpath("./td")
+            if len(cells) < 4 or cells[3].text_content().strip().upper() not in {"10-Q", "10-K", "10-Q/A", "10-K/A"}:
+                continue
+            for href in cells[2].xpath(".//a/@href"):
+                document = filing_url(urljoin(base, href))
+                if document.startswith(base):
+                    return document.rsplit("/", 1)[1], report_html(client, document)
+        raise ValueError("This index has no 10-Q or 10-K HTML document.")
+    return url.rsplit("/", 1)[1], report_html(client, url)
 
 
 def select_filing(client, cik, form, month):
@@ -85,10 +129,7 @@ def download_pair(client, ticker, cik, row, data_dir):
         name = row["primaryDocument"]
         if not name.lower().endswith((".htm", ".html")):
             raise ValueError(f"primary document is not HTML: {name}")
-        content = client.get(base + name)
-        if not re.search(br"<html\b", content, re.I):
-            raise ValueError(f"invalid HTML report at {base}{name}")
-        pending[report] = content
+        pending[report] = report_html(client, base + name)
     if not facts.is_file():
         index = client.get(f"{base}{accession}-index.htm")
         url = instance_url(index, base)
