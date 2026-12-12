@@ -296,6 +296,9 @@ class DevFilingTests(unittest.TestCase):
             chunks = load_chunks(ROOT / "data" / "chunks" / f"{record['filing_id']}.jsonl")
             result = baseline.answer(record["filing_id"], record["question"], chunks)["answer"]
             with self.subTest(question_id=record["question_id"]):
+                if not record.get("answerable", True):
+                    self.assertEqual(result["status"], CHECK_BY_HAND)
+                    continue
                 self.assertEqual(result["status"], ANSWERED, result["reason"])
                 if record["unit"] == "USD/shares":
                     self.assertIsNone(result["value_usd"])
