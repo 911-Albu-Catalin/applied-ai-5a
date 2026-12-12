@@ -29,6 +29,12 @@ from rag.retrieval import DEFAULT_TOP_K, get_retriever
 from scripts.download_filings import SecClient, download_filing_html, filing_url
 
 METHODS = ("bm25", "dense", "hybrid", "none")
+# Shown in the UI; "none" is the rule-based baseline in rag/baseline.py (no retriever, no LLM).
+METHOD_LABELS = {"none": "baseline (regex, no LLM)"}
+
+
+def method_label(method):
+    return METHOD_LABELS.get(method, method)
 
 
 @st.cache_resource
@@ -148,7 +154,7 @@ def show_turn(turn):
     with st.chat_message("user"):
         st.text(turn["question"])
     with st.chat_message("assistant"):
-        st.caption(turn["retriever"])
+        st.caption(method_label(turn["retriever"]))
         if "error" in turn:
             st.error(turn["error"])
             return
@@ -194,8 +200,8 @@ def main():
         path = st.selectbox("Filing", paths, format_func=filing_label, key="selected_filing")
         supports_methods = "retriever" in signature(pipeline.answer_question).parameters
         method = st.selectbox(
-            "Retriever", METHODS,
-            format_func=lambda m: m if m == "bm25" or supports_methods else f"{m} (pending)",
+            "Retriever", METHODS, index=METHODS.index("hybrid"),
+            format_func=lambda m: method_label(m) if m == "bm25" or supports_methods else f"{method_label(m)} (pending)",
         )
         available = method == "bm25" or supports_methods
         if not available:
@@ -206,7 +212,7 @@ def main():
         return
     st.subheader(path.stem)
     sheet_key = (path, method)
-    if st.button("Generate fact sheet", help="Generate a quarterly fact sheet. Select the none retriever to run without an LLM."):
+    if st.button("Generate fact sheet", help="Generate a quarterly fact sheet. Select the baseline to run without an LLM."):
         try:
             with st.spinner("Generating fact sheet…"):
                 sheet = fact_sheet(path.stem, retriever=method, chunks_dir=path.parent,
