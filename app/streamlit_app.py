@@ -168,7 +168,9 @@ def show_turn(turn):
 
 
 def main():
-    st.set_page_config(page_title="Filing explorer")
+    st.set_page_config(page_title="Filing explorer", layout="wide")
+    st.html("<style>[data-testid='stMainBlockContainer']"
+            "{padding: 2rem 2rem 3rem; max-width: 1200px; margin: 0 auto;}</style>")
     try:
         for key in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
             if key in st.secrets:
@@ -211,15 +213,9 @@ def main():
         except (OSError, HTTPException, RuntimeError, ValueError, ImportError) as exc:
             st.error(f"Could not generate the fact sheet. {exc}")
     if sheet_key in state.fact_sheets:
-        sheet, markdown = state.fact_sheets[sheet_key]
-        st.caption(f"{sheet['company']} · Quarter ended {sheet['period_end']}")
-        for note in sheet["assumptions"]:
-            st.caption(note)
-        st.dataframe(sheet["rows"], hide_index=True,
-                     column_order=("metric", "period", "value_shown", "status", "reason", "evidence", "chunk_id"),
-                     column_config={"metric": "Metric", "period": "Period", "value_shown": "Reported value",
-                                    "status": "Status", "reason": "Reason", "evidence": "Quoted evidence",
-                                    "chunk_id": "Source chunk"})
+        _, markdown = state.fact_sheets[sheet_key]
+        with st.container(border=True):
+            st.markdown(markdown)
         st.download_button("Download Markdown", markdown, f"{path.stem}-{method}.md",
                            mime="text/markdown")
 

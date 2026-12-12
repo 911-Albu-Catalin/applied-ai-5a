@@ -128,14 +128,14 @@ class FilingExplorerTests(unittest.TestCase):
             sheet, markdown = app.session_state["fact_sheets"][(path, "bm25")]
             self.assertEqual(sheet["company"], "Example Co")
             self.assertIn("Missing figure", markdown)
-            self.assertEqual(len(app.dataframe), 1)
+            self.assertIn(markdown.strip(), [item.value for item in app.markdown])
             self.assertEqual(len(app.get("download_button")), 1)
             app.selectbox[0].select(other).run()
             self.assertFalse(app.chat_message)
-            self.assertFalse(app.dataframe)
+            self.assertNotIn(markdown.strip(), [item.value for item in app.markdown])
             app.selectbox[0].select(path).run()
             self.assertEqual(len(app.chat_message), 6)
-            self.assertEqual(len(app.dataframe), 1)
+            self.assertIn(markdown.strip(), [item.value for item in app.markdown])
             self.assertEqual(model.return_value.call_count, 3 + len(sheet["rows"]))
             model.assert_called_once()
 
@@ -150,7 +150,8 @@ class FilingExplorerTests(unittest.TestCase):
             sheet, markdown = app.session_state["fact_sheets"][(path, "none")]
             self.assertEqual(sheet["period_end"], "2026-09-30")
             answered = next(row for row in sheet["rows"] if row["status"] == "answered")
-            self.assertIn(answered["value_shown"], app.dataframe[0].value["value_shown"].tolist())
+            self.assertIn(markdown.strip(), [item.value for item in app.markdown])
+            self.assertIn(answered["value_shown"], markdown)
             self.assertIn(answered["chunk_id"], markdown)
             self.assertEqual(markdown, fact_sheet_markdown(sheet))
             self.assertEqual(len(app.get("download_button")), 1)
