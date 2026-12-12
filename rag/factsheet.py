@@ -211,7 +211,8 @@ def _qa(row: dict) -> list[str]:
         if row.get("evidence"):
             lines += ["", f"> {_text(row['evidence'])}", ">", f"> Source: `{_text(row.get('chunk_id'))}`"]
     else:
-        lines.append(f"A: Not answered. {_text(row.get('reason')) or 'No reason given.'}")
+        reason = _text(row.get("reason")) or "No reason given."
+        lines.append(f"A: Not answered. {reason[:1].upper() + reason[1:]}")
     return lines + [""]
 
 

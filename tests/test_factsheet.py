@@ -188,7 +188,7 @@ class MarkdownTests(unittest.TestCase):
         self.assertIn(f"**Q: {self.NET_INCOME_Q}**\n\nA: $5 million", answers)
         self.assertIn("> Three months ended September 30, 2026: $5", answers)  # newline folded
         self.assertIn("Source: `acme-1`", answers)
-        self.assertIn(f"**Q: {self.CASH_Q}**\n\nA: Not answered. no table row labelled like 'cash'", needs)
+        self.assertIn(f"**Q: {self.CASH_Q}**\n\nA: Not answered. No table row labelled like 'cash'", needs)
         self.assertNotIn(self.NET_INCOME_Q, needs)
 
     def test_nothing_to_check(self):

@@ -154,7 +154,9 @@ def show_turn(turn):
             return
         answer = turn["answer"]
         if answer["status"] == "check_by_hand":
-            st.warning(answer["reason"])
+            st.badge("Check by hand", icon=":material/front_hand:", color="orange")
+            reason = (answer.get("reason") or "No reason given.").strip()
+            st.warning(reason[:1].upper() + reason[1:])
             return
         value = answer.get("value_shown")
         if value is None:
