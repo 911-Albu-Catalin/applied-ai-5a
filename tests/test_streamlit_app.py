@@ -114,6 +114,9 @@ class FilingExplorerTests(unittest.TestCase):
                 ConnectionRefusedError("Model offline"),
             ]
             app = AppTest.from_file(str(APP), default_timeout=20).run()
+            self.assertEqual(app.selectbox[1].value, "hybrid")  # the app's default retriever
+            # bm25 keeps this test independent of the embedding model that hybrid loads.
+            app.selectbox[1].select("bm25").run()
             app.chat_input[0].set_value("What were sales?").run()
             self.assertFalse(app.exception)
             self.assertEqual(app.metric[0].value, "$42 million")
