@@ -2,6 +2,7 @@
 
     python -m evaluation.score --split test --retriever bm25 [--limit N]
     python -m evaluation.score --rescore evaluation/results/test-bm25-20261210-153000.jsonl
+    python -m evaluation.score --split test --retriever bm25 --vote [--vote-model MODEL]
 
 A run asks the pipeline every question of evaluation/answer_keys/<split>.jsonl (through
 evaluation.run.run_questions) and saves one line per question to
@@ -25,6 +26,12 @@ missing field means answerable).
                        was retrieved. An approximation: the answer key has no gold chunk ids.
     Hit@20             the same over the first 20 retrieved chunks, which is all the LLM is given
                        (rag.retrieval.DEFAULT_TOP_K). Runs saved with k=5 can only score 5 here.
+
+With --vote, the pipeline extracts twice (the second time with the chunks reversed, and with
+--vote-model on another model) and answers only when both runs give the same value and
+chunk_id. The predictions then keep both runs, so the report also compares precision and
+coverage without voting (run 1 alone, i.e. the normal pipeline), run 2 alone and with voting,
+and counts the answers voting dropped. The file is named <split>-<retriever>-vote-<timestamp>.
 """
 
 from __future__ import annotations
@@ -41,7 +48,7 @@ from pathlib import Path
 
 from evaluation.run import run_questions
 from rag.evidence import EPS_UNIT, normalize_text, parse_evidence, parsed_amount
-from rag.extraction import ANSWERED, CHECK_BY_HAND
+from rag.extraction import ANSWERED, CHECK_BY_HAND, ChatModel
 from rag.pipeline import CHUNKS_DIR, RETRIEVERS, answer_question, check_retriever
 from rag.retrieval import DEFAULT_TOP_K, load_chunks
 
@@ -225,31 +232,76 @@ def table(title: str, judgements: list[Judgement]) -> str:
     return "\n".join(lines)
 
 
+UNSEEN_TITLE = "Not used in development (used_in_development == false)"
+VOTING_COLUMNS = ("Run 1 alone (no voting)", "Run 2 alone (reversed chunks)", "With voting")
+
+
+def run_alone(prediction: dict, number: int) -> dict:
+    """The prediction as if the pipeline had stopped after one run of a voting pipeline."""
+    return {**prediction, "answer": prediction["votes"][number]}
+
+
+def rate(count: int, total: int) -> str:
+    return f"{count} / {total} ({100 * count / total:.1f}%)" if total else f"{count} / {total} (n/a)"
+
+
+def voting_table(title: str, records: list[dict], store: ChunkStore) -> str:
+    """Precision, coverage and accuracy per run and with voting, and what voting dropped."""
+    columns = [[judge(r["key"], run_alone(r["prediction"], 0), store) for r in records],
+               [judge(r["key"], run_alone(r["prediction"], 1), store) for r in records],
+               [judge(r["key"], r["prediction"], store) for r in records]]
+    lines = [f"## {title}", "", f"n = {len(records)}", "",
+             "| Metric | " + " | ".join(VOTING_COLUMNS) + " |", "| --- |" + " ---: |" * len(VOTING_COLUMNS)]
+    scores = [{name: (count, total) for name, count, total in metrics(judgements)} for judgements in columns]
+    for name in ("Precision", "Coverage", "Accuracy"):
+        lines.append(f"| {name} | " + " | ".join(rate(*column[name]) for column in scores) + " |")
+
+    first, _, voted = columns
+    dropped = [f for f, v in zip(first, voted) if f.answered and not v.answered]
+    right = sum(j.correct for j in dropped)
+    lines += ["", f"Voting turned {len(dropped)} of run 1's {sum(j.answered for j in first)} answers into "
+                  f"check_by_hand: {len(dropped) - right} wrong answers caught, {right} right answers lost."]
+    return "\n".join(lines)
+
+
 def report(records: list[dict], name: str, store: ChunkStore | None = None) -> str:
     store = store or ChunkStore()
     judgements = [judge(r["key"], r["prediction"], store) for r in records]
-    return "\n\n".join([
+    sections = [
         f"# Scores for {name}",
         table("All questions", judgements),
-        table("Not used in development (used_in_development == false)", [j for j in judgements if j.unseen]),
-    ]) + "\n"
+        table(UNSEEN_TITLE, [j for j in judgements if j.unseen]),
+    ]
+    voted = [r for r in records if "votes" in r["prediction"]]
+    if voted:
+        unseen = [r for r in voted if r["key"].get("used_in_development") is False]
+        sections += ["# Agreement voting: without and with",
+                     voting_table("All questions", voted, store),
+                     voting_table(UNSEEN_TITLE, unseen, store)]
+    return "\n\n".join(sections) + "\n"
 
 
 # ---------------------------------------------------------------------------
 # Running and rescoring
 # ---------------------------------------------------------------------------
 
-def pipeline_for(retriever: str):
+def pipeline_for(retriever: str, vote: bool = False, vote_model: str | None = None):
     """answer_question with this retriever; stops before the run if the pipeline cannot use it."""
     try:
         check_retriever(retriever)
     except ValueError as e:
         raise SystemExit(f"--retriever {retriever}: {e}")
-    return partial(answer_question, retriever=retriever)
+    if not vote:
+        return partial(answer_question, retriever=retriever)
+    # One connection per model for the whole run, instead of one per question.
+    llm = ChatModel()
+    vote_llm = ChatModel(vote_model) if vote_model else None
+    return partial(answer_question, retriever=retriever, vote=True, llm=llm, vote_llm=vote_llm)
 
 
 def run(split: str, retriever: str, limit: int | None = None, pipeline=None,
-        answer_keys_dir: Path = ANSWER_KEYS_DIR, results_dir: Path = RESULTS_DIR) -> Path:
+        answer_keys_dir: Path = ANSWER_KEYS_DIR, results_dir: Path = RESULTS_DIR, vote: bool = False,
+        vote_model: str | None = None) -> Path:
     """Ask the pipeline every question of the split; save and return the predictions file."""
     lines = [line for line in (Path(answer_keys_dir) / f"{split}.jsonl").read_text(encoding="utf-8").splitlines()
              if line.strip()]
@@ -261,17 +313,19 @@ def run(split: str, retriever: str, limit: int | None = None, pipeline=None,
         if key["question_id"] in keys:
             raise ValueError(f"duplicate question_id {key['question_id']} in the {split} answer key")
         keys[key["question_id"]] = key
-    pipeline = pipeline or pipeline_for(retriever)
+    pipeline = pipeline or pipeline_for(retriever, vote, vote_model)
 
     results_dir = Path(results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
-    path = results_dir / f"{split}-{retriever}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    path = results_dir / f"{split}-{retriever}{'-vote' if vote else ''}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         for number, (question_id, prediction) in enumerate(run_questions(lines, pipeline), 1):
             record = {"question_id": question_id, "key": keys[question_id], "prediction": prediction}
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
             f.flush()  # a crash later in the run keeps the questions already answered
             status = (prediction.get("answer") or {}).get("status")
+            if "votes" in prediction:
+                status += f" (runs: {', '.join(v['status'] for v in prediction['votes'])})"
             print(f"[{number}/{len(lines)}] {question_id}: {status}", file=sys.stderr)
     return path
 
@@ -301,16 +355,21 @@ def main() -> None:
     parser.add_argument("--split", choices=SPLITS, help="answer key to run: evaluation/answer_keys/<split>.jsonl")
     parser.add_argument("--retriever", choices=RETRIEVERS, default="bm25")
     parser.add_argument("--limit", type=positive_int, help="only the first N questions")
+    parser.add_argument("--vote", action="store_true",
+                        help="extract twice (chunks reversed the second time) and answer only if both runs agree")
+    parser.add_argument("--vote-model", help="with --vote, the model for the second run (default: the same model)")
     parser.add_argument("--rescore", type=Path, metavar="FILE",
                         help="recompute the scores of a saved predictions file, without calling the LLM")
     args = parser.parse_args()
 
     if args.rescore:
-        if args.split or args.limit:
-            parser.error("--rescore takes no --split or --limit: the file already holds the questions")
+        if args.split or args.limit or args.vote or args.vote_model:
+            parser.error("--rescore takes no --split, --limit or --vote: the file already holds the answers")
         path = args.rescore
     elif args.split:
-        path = run(args.split, args.retriever, args.limit)
+        if args.vote_model and not args.vote:
+            parser.error("--vote-model needs --vote")
+        path = run(args.split, args.retriever, args.limit, vote=args.vote, vote_model=args.vote_model)
         print(f"Saved predictions to {path}", file=sys.stderr)
     else:
         parser.error("give --split to run the pipeline, or --rescore FILE")

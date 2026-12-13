@@ -3,6 +3,7 @@
 The model sees the company name, the question, and each chunk as its chunk_id plus its text.
 It must answer only from those chunks and cite the chunk and a verbatim quote.
 Every answer is then checked in Python; anything that fails becomes check_by_hand.
+extract_with_vote runs the extraction twice and keeps an answer only when both runs agree.
 The figure and period in the answer are read from the quoted line by rag.evidence, and the
 model's own value and unit only serve as a cross-check.
 
@@ -122,10 +123,10 @@ def build_messages(company_name, question, chunks):
 class ChatModel:
     """Sends chat messages to the model server set in the env vars and returns its reply."""
 
-    def __init__(self):
+    def __init__(self, model=None):
         self.base_url = os.environ.get("LLM_BASE_URL", "http://localhost:1234/v1").rstrip("/")
         self.api_key = os.environ.get("LLM_API_KEY", "")
-        self.model = os.environ.get("LLM_MODEL") or self.first_model()
+        self.model = model or os.environ.get("LLM_MODEL") or self.first_model()
 
     def post(self, path, payload=None):
         data = json.dumps(payload).encode() if payload is not None else None
@@ -293,3 +294,40 @@ def extract(company_name, question, chunks, llm=None):
     except ValueError as e:  # json.JSONDecodeError is a ValueError too
         return check_by_hand(f"could not parse model reply: {e}")
     return validate(response, question, chunks)
+
+
+# ---------------------------------------------------------------------------
+# Agreement voting
+# ---------------------------------------------------------------------------
+
+# The fields both runs must agree on. value is the EPS figure (value_usd is null there) and unit
+# tells an EPS answer from a dollar total, so these two only matter for EPS questions.
+VOTE_FIELDS = ["value_usd", "value", "unit", "chunk_id"]
+
+
+def vote(first, second):
+    """Keep `first` only if `second` gives the same figure from the same chunk, else check_by_hand."""
+    if first["status"] != ANSWERED:
+        return first
+    if second["status"] != ANSWERED:
+        return check_by_hand(f"runs disagree: second run returned check_by_hand ({second['reason']})")
+    differ = [field for field in VOTE_FIELDS if first.get(field) != second.get(field)]
+    if differ:
+        shown = "; ".join(f"{field} {first.get(field)!r} vs {second.get(field)!r}" for field in differ)
+        return check_by_hand(f"runs disagree on {shown}")
+    return first
+
+
+def extract_with_vote(company_name, question, chunks, llm=None, vote_llm=None):
+    """Extract twice and return (answer, [first run, second run]).
+
+    The second run gets the chunks in reverse order, so an answer that only comes from the
+    model favouring the first (or last) chunk does not survive. vote_llm, when given, also
+    makes the second run use another model. The answer is the first run's answer if both
+    runs give the same value and chunk_id, otherwise check_by_hand.
+    """
+    if chunks:
+        llm = llm or ChatModel()  # one connection for both runs
+    first = extract(company_name, question, chunks, llm=llm)
+    second = extract(company_name, question, list(reversed(chunks)), llm=vote_llm or llm)
+    return vote(first, second), [first, second]

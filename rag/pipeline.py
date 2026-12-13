@@ -7,6 +7,8 @@
 (bge-small embeddings), hybrid (BM25 + MiniLM) or none (the rule-based baseline in
 rag/baseline.py: no search, no LLM). Pass --chunk-ids to skip retrieval and give
 the model exactly those chunks (useful for demos and for testing extraction on its own).
+Pass --vote to extract twice, the second time with the chunks reversed (and with --vote-model,
+another model), and answer only when both runs give the same value and chunk_id.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import sys
 from pathlib import Path
 
 from rag import baseline
-from rag.extraction import LLM, extract
+from rag.extraction import LLM, ChatModel, extract, extract_with_vote
 from rag.retrieval import DEFAULT_TOP_K, METHODS, get_retriever, retrieve
 
 CHUNKS_DIR = Path(__file__).resolve().parents[1] / "data" / "chunks"
@@ -64,12 +66,17 @@ def answer_question(
     chunk_ids: list[str] | None = None,
     chunks_dir: str | Path = CHUNKS_DIR,
     llm: LLM | None = None,
+    vote: bool = False,
+    vote_llm: LLM | None = None,
 ) -> dict:
     """Run the pipeline. Returns the ids of the chunks given to the model and the validated answer.
 
     retriever is one of RETRIEVERS. With chunk_ids, retrieval is skipped and "retriever" in
     the result is None. retriever="none" runs the baseline over the whole filing (no LLM;
     k, chunk_ids and llm are ignored) and lists its top candidate rows as retrieved_chunk_ids.
+    With vote, the extraction runs twice (see rag.extraction.extract_with_vote) and the result
+    also holds both runs' answers in "votes"; votes[0] is what the pipeline would have answered
+    without voting.
     """
     check_retriever(retriever)
     if retriever == "none":
@@ -79,14 +86,22 @@ def answer_question(
         chunks = chunks_by_id(filing_id, chunk_ids, chunks_dir)
     else:
         chunks = retrieve(chunks_path(filing_id, chunks_dir), question, k, method=retriever)
-    answer = extract(company_name(filing_id, chunks_dir), question, chunks, llm=llm)
-    return {
+    company = company_name(filing_id, chunks_dir)
+    votes = None
+    if vote:
+        answer, votes = extract_with_vote(company, question, chunks, llm=llm, vote_llm=vote_llm)
+    else:
+        answer = extract(company, question, chunks, llm=llm)
+    result = {
         "filing_id": filing_id,
         "question": question,
         "retriever": None if chunk_ids else retriever,
         "retrieved_chunk_ids": [c["chunk_id"] for c in chunks],
         "answer": answer,
     }
+    if votes is not None:
+        result["votes"] = votes
+    return result
 
 
 def main() -> None:
@@ -99,14 +114,20 @@ def main() -> None:
     parser.add_argument("--chunk-ids", nargs="+", help="skip retrieval and use exactly these chunks")
     parser.add_argument("--chunks-dir", default=CHUNKS_DIR, help="folder holding <filing-id>.jsonl")
     parser.add_argument("--show-chunks", action="store_true", help="also print the chunks given to the model")
+    parser.add_argument("--vote", action="store_true",
+                        help="extract twice (chunks reversed the second time); answer only if both runs agree")
+    parser.add_argument("--vote-model", help="with --vote, the model for the second run (default: the same model)")
     args = parser.parse_args()
     try:
         check_retriever(args.retriever)
     except ValueError as e:
         parser.error(str(e))
+    if args.vote_model and not args.vote:
+        parser.error("--vote-model needs --vote")
 
     result = answer_question(args.filing_id, args.question, retriever=args.retriever, k=args.k,
-                             chunk_ids=args.chunk_ids, chunks_dir=args.chunks_dir)
+                             chunk_ids=args.chunk_ids, chunks_dir=args.chunks_dir, vote=args.vote,
+                             vote_llm=ChatModel(args.vote_model) if args.vote_model else None)
 
     # Context goes to stderr so stdout stays pure JSON (pipeable into jq or a file).
     source = "given" if args.chunk_ids else f"retrieved by {result['retriever']}"
@@ -115,6 +136,10 @@ def main() -> None:
         print(f"  - {chunk['chunk_id']}", file=sys.stderr)
         if args.show_chunks:
             print("      " + chunk["text"].replace("\n", "\n      "), file=sys.stderr)
+    if args.vote:
+        for number, answer in enumerate(result["votes"], 1):
+            print(f"Run {number}: {answer['status']} {answer['value_shown'] or answer['reason']}"
+                  f"{' from ' + answer['chunk_id'] if answer['chunk_id'] else ''}", file=sys.stderr)
     print(json.dumps(result["answer"], indent=2, ensure_ascii=False))
 
 
