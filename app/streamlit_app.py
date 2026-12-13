@@ -28,7 +28,7 @@ from rag.factsheet import fact_sheet, fact_sheet_markdown
 from rag.retrieval import DEFAULT_TOP_K, get_retriever
 from scripts.download_filings import SecClient, download_filing_html, filing_url
 
-METHODS = ("bm25", "dense", "hybrid", "none")
+METHODS = ("bm25", "dense", "bge", "hybrid", "none")
 # Shown in the UI; "none" is the rule-based baseline in rag/baseline.py (no retriever, no LLM).
 METHOD_LABELS = {"none": "baseline (regex, no LLM)"}
 
