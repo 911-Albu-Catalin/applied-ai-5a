@@ -16,6 +16,8 @@ The model is any server with an OpenAI-style /chat/completions API, set with env
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 from decimal import Decimal
 from typing import Annotated, Callable, Literal
@@ -120,6 +122,9 @@ def build_messages(company_name, question, chunks):
     ]
 
 
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
 class ChatModel:
     """Sends chat messages to the model server set in the env vars and returns its reply."""
 
@@ -128,12 +133,20 @@ class ChatModel:
         self.api_key = os.environ.get("LLM_API_KEY", "")
         self.model = model or os.environ.get("LLM_MODEL") or self.first_model()
 
-    def post(self, path, payload=None):
+    def post(self, path, payload=None, attempts=5):
+        """POST to the server, retrying rate limits (429) and server errors (5xx) with backoff."""
         data = json.dumps(payload).encode() if payload is not None else None
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"}
-        request = urllib.request.Request(self.base_url + path, data=data, headers=headers)
-        with urllib.request.urlopen(request, timeout=300) as response:
-            return json.loads(response.read())
+        for attempt in range(attempts):
+            request = urllib.request.Request(self.base_url + path, data=data, headers=headers)
+            try:
+                with urllib.request.urlopen(request, timeout=300) as response:
+                    return json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                body = error.read().decode(errors="replace")
+                if error.code not in RETRY_STATUSES or attempt == attempts - 1:
+                    raise RuntimeError(f"HTTP {error.code} from {self.base_url}{path}: {body}") from error
+                time.sleep(min(2 ** attempt, 30))  # 1, 2, 4, 8 s
 
     def first_model(self):
         models = [m["id"] for m in self.post("/models")["data"] if "embed" not in m["id"]]
