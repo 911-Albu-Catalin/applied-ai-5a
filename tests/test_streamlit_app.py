@@ -142,6 +142,35 @@ class FilingExplorerTests(unittest.TestCase):
             self.assertEqual(model.return_value.call_count, 3 + len(sheet["rows"]))
             model.assert_called_once()
 
+    def test_agreement_voting_toggle_runs_twice_and_drops_disagreements(self):
+        evidence = "Three months ended September 30, 2026: $42 million"
+        chunk = {"chunk_id": "sample-p1", "type": "table_row", "text": f"Sales\n{evidence}",
+                 "filing_metadata": {"company_name": "Example Co"}}
+        (self.folder / "sample.jsonl").write_text(json.dumps(chunk), encoding="utf-8")
+        answer = {"status": "answered", "candidates": [evidence], "reason": None, "value": 42, "unit": "USD millions",
+                  "period": "2026", "chunk_id": "sample-p1", "evidence": evidence}
+        missing = {"status": "check_by_hand", "reason": "Missing quarter", "candidates": [],
+                   "value": None, "unit": None, "period": None, "chunk_id": None, "evidence": None}
+        with patch.object(pipeline, "CHUNKS_DIR", self.folder), patch("rag.extraction.ChatModel") as model:
+            model.return_value.side_effect = [json.dumps(answer), json.dumps(answer),
+                                              json.dumps(answer), json.dumps(missing)]
+            app = AppTest.from_file(str(APP), default_timeout=20).run()
+            app.selectbox[1].select("bm25").run()
+            self.assertFalse(app.toggle[0].value)
+            app.toggle[0].set_value(True).run()
+            app.chat_input[0].set_value("What were sales?").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.metric[0].value, "$42 million")
+            self.assertIn("bm25 · agreement voting", [item.value for item in app.caption])
+            texts = [item.value for item in app.text]
+            self.assertIn("Run 1: $42 million from sample-p1", texts)
+            self.assertIn("Run 2 (chunks reversed): $42 million from sample-p1", texts)
+            app.chat_input[0].set_value("And again?").run()
+            self.assertIn("Runs disagree: second run returned check_by_hand", app.warning[0].value)
+            self.assertEqual(model.return_value.call_count, 4)
+            app.selectbox[1].select("none").run()
+            self.assertTrue(app.toggle[0].disabled)
+
     def test_baseline_fact_sheet_displays_and_exports_real_filing(self):
         path = pipeline.CHUNKS_DIR / "ms-20260930.jsonl"
         with patch("rag.extraction.ChatModel") as model:

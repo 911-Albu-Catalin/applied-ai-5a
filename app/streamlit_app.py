@@ -47,7 +47,8 @@ def load_bm25(chunks_path):
     return get_retriever(chunks_path)
 
 
-def ask(path, question, method):
+def ask(path, question, method, vote=False):
+    """Answer with the pipeline; returns its result (with "votes" when voting ran)."""
     options = {"chunks_dir": path.parent}
     if "retriever" in signature(pipeline.answer_question).parameters:
         options["retriever"] = method
@@ -56,7 +57,9 @@ def ask(path, question, method):
         options["chunk_ids"] = [hit["chunk_id"] for hit in hits]
     if method != "none":
         options["llm"] = load_model()
-    return pipeline.answer_question(path.stem, question, **options)["answer"]
+        if vote:
+            options["vote"] = True
+    return pipeline.answer_question(path.stem, question, **options)
 
 
 def save_upload(upload, directory):
@@ -150,11 +153,31 @@ def filing_label(path):
     return f"{path.stem} (import {path.parent.name[:8]})"
 
 
+def shown_value(answer):
+    value = answer.get("value_shown")
+    return f"{answer['value']} {answer['unit']}" if value is None else value
+
+
+def run_summary(answer):
+    if answer["status"] == "check_by_hand":
+        return f"check by hand: {answer.get('reason') or 'no reason given'}"
+    return f"{shown_value(answer)} from {answer['chunk_id']}"
+
+
+def show_votes(votes):
+    with st.expander("Agreement voting runs"):
+        for label, run in zip(("Run 1", "Run 2 (chunks reversed)"), votes):
+            st.text(f"{label}: {run_summary(run)}")
+
+
 def show_turn(turn):
     with st.chat_message("user"):
         st.text(turn["question"])
     with st.chat_message("assistant"):
-        st.caption(method_label(turn["retriever"]))
+        caption = method_label(turn["retriever"])
+        if turn.get("vote"):
+            caption += " · agreement voting"
+        st.caption(caption)
         if "error" in turn:
             st.error(turn["error"])
             return
@@ -163,16 +186,17 @@ def show_turn(turn):
             st.badge("Check by hand", icon=":material/front_hand:", color="orange")
             reason = (answer.get("reason") or "No reason given.").strip()
             st.warning(reason[:1].upper() + reason[1:])
+            if turn.get("votes"):
+                show_votes(turn["votes"])
             return
-        value = answer.get("value_shown")
-        if value is None:
-            value = f"{answer['value']} {answer['unit']}"
-        st.metric("Reported value", value)
+        st.metric("Reported value", shown_value(answer))
         st.text(answer["period"])
         st.caption("Quoted evidence")
         st.text(answer["evidence"])
         with st.expander("Source chunk"):
             st.code(answer["chunk_id"], language=None)
+        if turn.get("votes"):
+            show_votes(turn["votes"])
 
 
 def main():
@@ -206,6 +230,12 @@ def main():
         available = method == "bm25" or supports_methods
         if not available:
             st.info("This retriever is pending pipeline integration. Choose bm25 to continue.")
+        vote = st.toggle(
+            "Agreement voting", key="agreement_voting", disabled=method == "none",
+            help="Ask the model twice (chunks reversed the second time) and answer only if both runs "
+                 "agree; otherwise check by hand. Doubles LLM calls. Applies to chat questions, "
+                 "not the fact sheet or the baseline.",
+        ) and method != "none"
 
     if path is None:
         st.info("Upload an .htm filing or import one from SEC EDGAR to get started.")
@@ -232,10 +262,13 @@ def main():
         show_turn(turn)
     question = st.chat_input("Ask about this filing", disabled=not available)
     if question and question.strip() and available:
-        turn = {"question": question.strip(), "retriever": method}
+        turn = {"question": question.strip(), "retriever": method, "vote": vote}
         try:
             with st.spinner("Checking the filing…"):
-                turn["answer"] = ask(path, turn["question"], method)
+                result = ask(path, turn["question"], method, vote)
+                turn["answer"] = result["answer"]
+                if "votes" in result:
+                    turn["votes"] = result["votes"]
         except (OSError, HTTPException, RuntimeError, ValueError) as exc:
             turn["error"] = f"Could not answer the question. {exc}"
         history.append(turn)
